@@ -1,0 +1,291 @@
+-- ============================================================
+-- 1. CARREGAMENTO DAS BIBLIOTECAS
+-- ============================================================
+local repo = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/"
+local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
+local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))()
+local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
+
+-- Configuração dos gerenciadores
+ThemeManager:SetLibrary(Library)
+SaveManager:SetLibrary(Library)
+SaveManager:IgnoreThemeSettings()
+SaveManager:SetIgnoreIndexes({ "MenuKeybind" })
+ThemeManager:SetFolder("MeuScriptHub")
+SaveManager:SetFolder("MeuScriptHub/Game")
+
+-- ============================================================
+-- 2. CRIAÇÃO DA JANELA PRINCIPAL
+-- ============================================================
+local Window = Library:CreateWindow({
+    Title = "Meu Script Avançado",
+    Footer = "v2.0",
+    ToggleKeybind = Enum.KeyCode.RightControl, -- Tecla para abrir/fechar
+    Center = true,
+    AutoShow = true,
+    Resizable = true,
+})
+
+-- Criação das abas
+local Tabs = {
+    Main = Window:AddTab("Principal", "home"),
+    Aimbot = Window:AddTab("Aimbot", "crosshair"),
+    UISettings = Window:AddTab("UI Settings", "settings"),
+}
+
+-- ============================================================
+-- 3. ABA PRINCIPAL: CONTROLE DE VELOCIDADE (já existente)
+-- ============================================================
+local SpeedGroup = Tabs.Main:AddGroupbox({
+    Side = "Left",
+    Name = "Velocidade",
+    IconName = "speed",
+})
+
+local currentSpeed = 16
+
+local function applySpeed(value)
+    local player = game.Players.LocalPlayer
+    local character = player.Character or player.CharacterAdded:Wait()
+    local humanoid = character:WaitForChild("Humanoid", 5)
+    if humanoid then
+        humanoid.WalkSpeed = value
+        currentSpeed = value
+    end
+end
+
+SpeedGroup:AddSlider("WalkSpeedSlider", {
+    Text = "Velocidade de Caminhada",
+    Default = 16,
+    Min = 0,
+    Max = 500,
+    Rounding = 0,
+    Suffix = " studs/s",
+    Callback = function(value)
+        applySpeed(value)
+    end,
+})
+
+-- Reaplica a velocidade quando o personagem renascer
+game.Players.LocalPlayer.CharacterAdded:Connect(function()
+    task.wait(1)
+    applySpeed(currentSpeed)
+end)
+
+applySpeed(currentSpeed) -- Aplica ao carregar
+
+-- ============================================================
+-- 4. ABA AIMBOT: CONFIGURAÇÕES E LÓGICA
+-- ============================================================
+local AimbotGroup = Tabs.Aimbot:AddGroupbox({
+    Side = "Left",
+    Name = "Aimbot",
+    IconName = "crosshair",
+})
+
+-- Variáveis de configuração do aimbot
+local aimbotEnabled = false
+local aimbotFOV = 100
+local aimbotSmoothness = 0.5
+local aimbotTargetPart = "Head"
+local aimbotTeamCheck = true
+local aimbotWallCheck = true
+
+-- Toggle principal do Aimbot
+local AimbotToggle = AimbotGroup:AddToggle("AimbotEnabled", {
+    Text = "Enable Aimbot",
+    Default = false,
+    Callback = function(value)
+        aimbotEnabled = value
+    end,
+})
+
+-- Keybind vinculado ao toggle (padrão: botão direito do mouse)
+AimbotToggle:AddKeyPicker("AimbotKey", {
+    Default = "MB2", -- MB1=Esquerdo, MB2=Direito, MB3=Scroll
+    Mode = "Hold",   -- "Hold", "Toggle", "Press", "Always"
+    Text = "Aimbot Key",
+    SyncToggleState = false,
+})
+
+-- Slider de FOV (campo de visão)
+AimbotGroup:AddSlider("AimbotFOV", {
+    Text = "FOV (Campo de Visão)",
+    Default = 100,
+    Min = 0,
+    Max = 1000,
+    Rounding = 0,
+    Suffix = " px",
+    Callback = function(value)
+        aimbotFOV = value
+    end,
+})
+
+-- Slider de suavidade da mira
+AimbotGroup:AddSlider("AimbotSmoothness", {
+    Text = "Smoothness",
+    Default = 0.5,
+    Min = 0.01,
+    Max = 1,
+    Rounding = 2,
+    Tooltip = "Valores menores = mira mais rápida; maiores = mais suave",
+    Callback = function(value)
+        aimbotSmoothness = value
+    end,
+})
+
+-- Dropdown para escolher a parte do corpo alvo
+AimbotGroup:AddDropdown("AimbotTargetPart", {
+    Text = "Target Part",
+    Values = { "Head", "HumanoidRootPart", "UpperTorso", "LowerTorso" },
+    Default = "Head",
+    Callback = function(value)
+        aimbotTargetPart = value
+    end,
+})
+
+-- Toggle para verificação de equipe
+AimbotGroup:AddToggle("AimbotTeamCheck", {
+    Text = "Team Check (Ignorar aliados)",
+    Default = true,
+    Callback = function(value)
+        aimbotTeamCheck = value
+    end,
+})
+
+-- Toggle para verificação de parede (line of sight)
+AimbotGroup:AddToggle("AimbotWallCheck", {
+    Text = "Wall Check (Ignorar atrás de paredes)",
+    Default = true,
+    Callback = function(value)
+        aimbotWallCheck = value
+    end,
+})
+
+-- Botão para resetar as configurações do aimbot
+AimbotGroup:AddButton("Reset Aimbot Settings", function()
+    -- Restaura os valores padrão
+    Library.Options.AimbotFOV:SetValue(100)
+    Library.Options.AimbotSmoothness:SetValue(0.5)
+    Library.Options.AimbotTargetPart:SetValue("Head")
+    Library.Options.AimbotTeamCheck:SetValue(true)
+    Library.Options.AimbotWallCheck:SetValue(true)
+    Library:Notify({
+        Title = "Aimbot",
+        Description = "Configurações resetadas para o padrão.",
+        Time = 3,
+    })
+end)
+
+-- Lógica do Aimbot
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local LocalPlayer = Players.LocalPlayer
+local Camera = workspace.CurrentCamera
+
+-- Função que encontra o jogador mais próximo dentro do FOV
+local function getClosestPlayer()
+    local closest = nil
+    local shortestDist = aimbotFOV
+    local mousePos = UserInputService:GetMouseLocation()
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player == LocalPlayer then continue end
+        if not player.Character then continue end
+        if aimbotTeamCheck and player.Team == LocalPlayer.Team then continue end
+
+        local part = player.Character:FindFirstChild(aimbotTargetPart)
+        if not part then continue end
+
+        local screenPos, onScreen = Camera:WorldToViewportPoint(part.Position)
+        if not onScreen then continue end
+
+        local dist = (Vector2.new(screenPos.X, screenPos.Y) - mousePos).Magnitude
+        if dist > shortestDist then continue end
+
+        -- Verificação de parede (raycast)
+        if aimbotWallCheck then
+            local ray = Ray.new(Camera.CFrame.Position, part.Position - Camera.CFrame.Position)
+            local hit = workspace:FindPartOnRay(ray, LocalPlayer.Character)
+            if hit and not hit:IsDescendantOf(player.Character) then
+                continue
+            end
+        end
+
+        shortestDist = dist
+        closest = player
+    end
+
+    return closest
+end
+
+-- Loop de renderização que aplica a mira
+RunService.RenderStepped:Connect(function()
+    if not aimbotEnabled then return end
+
+    -- Verifica se a tecla de aimbot está sendo pressionada
+    local keybind = Library.Options.AimbotKey
+    if keybind and not keybind:GetState() then return end
+
+    local target = getClosestPlayer()
+    if target then
+        local part = target.Character:FindFirstChild(aimbotTargetPart)
+        if part then
+            -- Calcula o CFrame que aponta para o alvo e aplica suavidade
+            local targetCF = CFrame.new(Camera.CFrame.Position, part.Position)
+            Camera.CFrame = Camera.CFrame:Lerp(targetCF, aimbotSmoothness)
+        end
+    end
+end)
+
+-- ============================================================
+-- 5. ABA UI SETTINGS: PERSONALIZAÇÃO DE CORES E TEMAS
+-- ============================================================
+local UIThemeGroup = Tabs.UISettings:AddGroupbox({
+    Side = "Left",
+    Name = "Aparência",
+    IconName = "palette",
+})
+
+-- ThemeManager: adiciona o seletor de temas embutidos (Default, BBot, Fatality, etc.)
+ThemeManager:ApplyToTab(Tabs.UISettings)
+
+-- ColorPicker personalizado para a cor de destaque (AccentColor)
+UIThemeGroup:AddColorPicker("AccentColor", {
+    Default = Color3.fromRGB(125, 85, 255), -- Roxo padrão
+    Title = "Cor de Destaque",
+    Transparency = 0,
+    Callback = function(Value)
+        Library.Scheme.AccentColor = Value
+        -- Tenta atualizar o tema ao vivo (pode não funcionar em todas as versões)
+        pcall(function()
+            ThemeManager:ThemeUpdate()
+        end)
+    end,
+})
+
+-- Botão para restaurar o tema padrão
+UIThemeGroup:AddButton("Resetar Tema para Padrão", function()
+    pcall(function()
+        ThemeManager:ApplyTheme("Default")
+    end)
+    Library:Notify({
+        Title = "Tema",
+        Description = "Tema restaurado para o padrão.",
+        Time = 3,
+    })
+end)
+
+-- ============================================================
+-- 6. CONFIGURAÇÕES FINAIS (SaveManager, etc.)
+-- ============================================================
+SaveManager:BuildConfigSection(Tabs.UISettings)
+SaveManager:LoadAutoloadConfig()
+
+-- Notificação de carregamento
+Library:Notify({
+    Title = "Script Carregado",
+    Description = "Use RightControl para abrir/fechar o menu.",
+    Time = 5,
+})
