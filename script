@@ -1,12 +1,7 @@
 -- ============================================================
--- Fated Realms Helper v12
--- v11 COMPLETO + fixes reais:
---   - Auto Harvest via InteractionService.Replicate(node)
---   - Auto Equip Tool com padrões amplos + wait 0.25s antes do fire
---   - Kill Aura: Stick x Movement sem conflito + restauração segura
---   - Aimbot: WorldToScreenPoint (alinha com mouse)
---   - Stamina Infinita via CharacterData real
---   - Auto Melee (mobs) intacto
+-- Fated Realms Helper v13
+-- Fixes: Aimbot KeyPicker, AutoEquip via hotbar, AutoHarvest multi-trigger,
+--        ESP nodes (HarvestNodes + NodeType), ESP mobs (bosses), ESP players
 -- ============================================================
 local repo = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/"
 local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
@@ -16,8 +11,8 @@ local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
 ThemeManager:SetLibrary(Library)
 SaveManager:SetLibrary(Library)
 SaveManager:IgnoreThemeSettings()
-ThemeManager:SetFolder("FatedRealmsV12")
-SaveManager:SetFolder("FatedRealmsV12/Game")
+ThemeManager:SetFolder("FatedRealmsV13")
+SaveManager:SetFolder("FatedRealmsV13/Game")
 
 -- CLEANUP
 if _G.__FatedRealmsCleanup then pcall(_G.__FatedRealmsCleanup) _G.__FatedRealmsCleanup = nil end
@@ -52,6 +47,7 @@ local RunService        = game:GetService("RunService")
 local UserInputService  = game:GetService("UserInputService")
 local Workspace         = game:GetService("Workspace")
 local CollectionService = game:GetService("CollectionService")
+local VirtualUser       = game:GetService("VirtualUser")
 local LocalPlayer = Players.LocalPlayer
 local function getCamera() return Workspace.CurrentCamera end
 
@@ -71,6 +67,9 @@ local okSkill, SkillService    = pcall(Sonar, "SkillService")
 local okIS, InteractionService = pcall(Sonar, "InteractionService")
 local okHN, HarvestNodeClient  = pcall(Sonar, "HarvestNodeClient")
 local okWrap, PlayerWrapper    = pcall(Sonar, "PlayerWrapper")
+local okConst, Constants       = pcall(Sonar, "Constants")
+local okHotbar, HotbarService  = pcall(Sonar, "HotbarService")
+local okHotbarC, HotbarClient  = pcall(Sonar, "HotbarClient")
 
 -- STATE
 local State = {
@@ -130,7 +129,7 @@ local State = {
     ESPCustomColor       = Color3.fromRGB(0, 200, 255),
     ESPCustomText        = Color3.fromRGB(0, 255, 255),
     ESPCustomNames       = {},
-    ESPMaxDistance       = 2000,
+    ESPMaxDistance       = 5000,
     ESPShowName          = true,
     ESPShowDistance      = true,
     ESPShowHealth        = true,
@@ -173,8 +172,8 @@ local COLOR_PRESETS = {
 
 -- WINDOW/TABS
 local Window = Library:CreateWindow({
-    Title = "Fated Realms Helper v12",
-    Footer = "v12 - harvest/equip/killaura fixes",
+    Title = "Fated Realms Helper v13",
+    Footer = "v13 - harvest + esp + aimbot fixes",
     ToggleKeybind = Enum.KeyCode.RightControl,
     Center = true, AutoShow = true, Resizable = true,
 })
@@ -194,6 +193,9 @@ local function getRoot() local c = getChar() return c and c:FindFirstChild("Huma
 local function getHum() local c = getChar() return c and c:FindFirstChildOfClass("Humanoid") end
 local function notify(t, d, s) pcall(function() Library:Notify({Title=t, Description=d, Time=s or 3}) end) end
 local function flatDist(a, b) local d = a - b return Vector3.new(d.X, 0, d.Z).Magnitude end
+local function isSameTeam(p)
+    return LocalPlayer.Team ~= nil and p.Team ~= nil and p.Team == LocalPlayer.Team
+end
 local function getNodePos(node)
     if not node or not node.Parent then return nil end
     if node:IsA("BasePart") then return node.Position end
@@ -289,7 +291,7 @@ local function setupAntiAFK()
     if AntiAFKConn then AntiAFKConn:Disconnect(); AntiAFKConn = nil end
     if not State.AntiAFK then return end
     AntiAFKConn = LocalPlayer.Idled:Connect(function()
-        local vu = game:GetService("VirtualUser")
+        local vu = VirtualUser
         pcall(function() vu:CaptureController(); vu:ClickButton2(Vector2.new()) end)
     end)
 end
@@ -299,37 +301,56 @@ local isGameHarvesting
 local findNearestHarvestNode
 
 -- ============================================================
--- AUTO EQUIP TOOLS (CORRIGIDO)
+-- AUTO EQUIP TOOLS (v13: hotbar keys + scan amplo)
 -- ============================================================
-local function findToolByPatterns(patterns)
-    if not patterns or #patterns == 0 then return nil end
+local function pressHotbarKey(n)
+    local keyCodes = {
+        [1] = Enum.KeyCode.One, [2] = Enum.KeyCode.Two, [3] = Enum.KeyCode.Three,
+        [4] = Enum.KeyCode.Four, [5] = Enum.KeyCode.Five,
+    }
+    local kc = keyCodes[n]
+    if not kc then return end
+    pcall(function()
+        local vim = VirtualUser
+        vim:SendKeyEvent(true, kc, false, game)
+        task.wait(0.05)
+        vim:SendKeyEvent(false, kc, false, game)
+    end)
+end
+
+local function findToolDeep(patterns)
+    if not patterns or #patterns == 0 then return nil, nil end
     local char = getChar()
     local backpack = LocalPlayer:FindFirstChild("Backpack")
-    local containers = {}
-    if char then containers[#containers+1] = char end
-    if backpack then containers[#containers+1] = backpack end
-    for _, container in ipairs(containers) do
-        for _, item in ipairs(container:GetChildren()) do
-            if item:IsA("Tool") then
-                local lower = item.Name:lower()
+    local roots = {}
+    if char then roots[#roots+1] = char end
+    if backpack then roots[#roots+1] = backpack end
+    for _, root in ipairs(roots) do
+        for _, item in ipairs(root:GetDescendants()) do
+            if item:IsA("Tool") or (item:IsA("Model") and item:FindFirstChild("Handle")) or item.Name == "Handle" then
+                local name = item.Name:lower()
                 for _, pat in ipairs(patterns) do
-                    if pat and pat ~= "" and lower:find(pat:lower(), 1, true) then
-                        return item
+                    if pat and pat ~= "" and name:find(pat:lower(), 1, true) then
+                        return item, root
                     end
                 end
             end
         end
     end
-    return nil
+    return nil, nil
+end
+
+local function findToolByPatterns(patterns)
+    local item = findToolDeep(patterns)
+    return item
 end
 
 local function equipTool(tool)
     local char = getChar()
     local hum = char and char:FindFirstChildOfClass("Humanoid")
-    if hum and tool then
-        local ok, err = pcall(function() hum:EquipTool(tool) end)
-        if not ok then warn("[AutoEquip] EquipTool erro:", err) return false end
-        return true
+    if hum and tool and tool:IsA("Tool") then
+        local ok = pcall(function() hum:EquipTool(tool) end)
+        return ok
     end
     return false
 end
@@ -349,15 +370,48 @@ local function autoEquipForNode(node)
         if State.ToolOtherName ~= "" then patterns = {State.ToolOtherName} end
     end
     local clean = {}
-    for _, p in ipairs(patterns) do
-        if p and p ~= "" then clean[#clean+1] = p end
-    end
+    for _, p in ipairs(patterns) do if p and p ~= "" then clean[#clean+1] = p end end
     if #clean == 0 then return false, "sem padrão para " .. nt end
-    local tool = findToolByPatterns(clean)
-    if not tool then return false, "tool não encontrada (" .. table.concat(clean, ",") .. ")" end
-    if tool.Parent == getChar() then return true, "já equipada: " .. tool.Name end
-    local ok = equipTool(tool)
-    return ok, ok and ("equipou: " .. tool.Name) or "falha EquipTool"
+
+    local char = getChar()
+    if char then
+        for _, c in ipairs(char:GetChildren()) do
+            if c:IsA("Tool") then
+                local n = c.Name:lower()
+                for _, p in ipairs(clean) do
+                    if n:find(p:lower(), 1, true) then return true, "já equipada: " .. c.Name end
+                end
+            end
+        end
+    end
+
+    local tool, root = findToolDeep(clean)
+    if tool then
+        if tool:IsA("Tool") and equipTool(tool) then
+            return true, "equipou Tool: " .. tool.Name
+        end
+        return false, "achou " .. tool.Name .. " mas não é Tool equipável"
+    end
+
+    -- Fallback: tenta hotbar keys 1-5
+    for i = 1, 5 do
+        pressHotbarKey(i)
+        task.wait(0.1)
+        local c = getChar()
+        if c then
+            for _, ch in ipairs(c:GetChildren()) do
+                if ch:IsA("Tool") then
+                    local n = ch.Name:lower()
+                    for _, p in ipairs(clean) do
+                        if n:find(p:lower(), 1, true) then
+                            return true, "hotbar key " .. i .. " -> " .. ch.Name
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return false, "não achou tool (" .. table.concat(clean, ",") .. ")"
 end
 
 -- ============================================================
@@ -371,41 +425,35 @@ UI.slider(FarmBox, "AutoHarvestRange", { Text = "Raio de busca", Default = 200, 
 UI.slider(FarmBox, "HarvestSafeDist", { Text = "Distância segura", Default = 5, Min = 3, Max = 15, Rounding = 0, Suffix = " studs", Callback = function(v) State.HarvestSafeDist = v end })
 UI.slider(FarmBox, "AutoHarvestReclick", { Text = "Intervalo entre tentativas", Default = 1.0, Min = 0.5, Max = 10, Rounding = 1, Suffix = "s", Callback = function(v) State.AutoHarvestReclick = v end })
 UI.input(FarmBox, "HarvestFilter", { Text = "Filtrar por nome (vazio=todos)", Default = "", Callback = function(v) State.HarvestFilter = v end })
-UI.input(FarmBox, "HarvestExtraTags", { Text = "Tags extras (vírgula)", Default = "", Placeholder = "ex: MapHittable, VegetationScatter", Callback = function(v) State.HarvestExtraTags = v end })
+UI.input(FarmBox, "HarvestExtraTags", { Text = "Tags extras (vírgula)", Default = "", Placeholder = "ex: Tree, Rock", Callback = function(v) State.HarvestExtraTags = v end })
 
 local EquipBox = UI.groupbox(Tabs.Farm, "Auto Equip Tools", "Left")
-UI.toggle(EquipBox, "AutoEquipToolsToggle", { Text = "Auto equipar ferramenta", Default = true, Tooltip = "Equipa picareta/machado antes de coletar", Callback = function(v) State.AutoEquipTools = v end })
+UI.toggle(EquipBox, "AutoEquipToolsToggle", { Text = "Auto equipar ferramenta", Default = true, Callback = function(v) State.AutoEquipTools = v end })
 UI.input(EquipBox, "ToolPickaxeName", { Text = "Nome da Picareta", Default = "Pickaxe", Callback = function(v) State.ToolPickaxeName = v end })
 UI.input(EquipBox, "ToolAxeName", { Text = "Nome do Machado", Default = "Axe", Callback = function(v) State.ToolAxeName = v end })
 UI.input(EquipBox, "ToolOtherName", { Text = "Outra tool (fallback)", Default = "", Callback = function(v) State.ToolOtherName = v end })
 
-UI.button(FarmBox, "Debug: LISTAR TODAS AS TOOLS", function()
+UI.button(FarmBox, "Debug: LISTAR TODAS AS TOOLS (deep)", function()
+    print("===== DEEP TOOLS INVENTORY =====")
     local char = getChar()
     local backpack = LocalPlayer:FindFirstChild("Backpack")
-    print("===== TOOLS INVENTORY =====")
-    local found = 0
-    if char then
-        for _, item in ipairs(char:GetChildren()) do
-            if item:IsA("Tool") then
-                found = found + 1
-                print(string.format("  [EQUIPADA] %s", item.Name))
+    local count = 0
+    local function scan(root, label)
+        if not root then return end
+        for _, d in ipairs(root:GetDescendants()) do
+            if d:IsA("Tool") or d:FindFirstChild("Handle") then
+                count = count + 1
+                print(string.format("  [%s] %s (%s)", label, d:GetFullName(), d.ClassName))
             end
         end
     end
-    if backpack then
-        for _, item in ipairs(backpack:GetChildren()) do
-            if item:IsA("Tool") then
-                found = found + 1
-                print(string.format("  [BACKPACK]  %s", item.Name))
-            end
-        end
-    end
-    if found == 0 then print("  NENHUMA TOOL ENCONTRADA") end
-    print("Total:", found)
-    notify("Tools", found .. " tools listadas (console).", 5)
+    scan(char, "CHAR")
+    scan(backpack, "BACKPACK")
+    print("Total:", count)
+    notify("Tools", count .. " tools listadas (F9).", 5)
 end)
 
-UI.button(FarmBox, "Debug: TESTAR COLETA (auto-equip + Replicate/Fire)", function()
+UI.button(FarmBox, "Debug: TESTAR COLETA (v13 multi-trigger)", function()
     local root = getRoot()
     if not root then notify("Harvest Test", "Sem RootPart.", 3) return end
     local best, bestDist = nil, math.huge
@@ -418,32 +466,50 @@ UI.button(FarmBox, "Debug: TESTAR COLETA (auto-equip + Replicate/Fire)", functio
         end
     end
     if not best then notify("Harvest Test", "Nenhum recurso próximo.", 3) return end
-    print("===== HARVEST TEST =====")
+    print("===== HARVEST TEST v13 =====")
     print("Node:", best:GetFullName(), "| NodeType:", best:GetAttribute("NodeType"))
-    print("Health antes:", best:GetAttribute("Health"), "/", best:GetAttribute("MaxHealth"))
+    print("Health:", best:GetAttribute("Health"), "/", best:GetAttribute("MaxHealth"))
     local char = getChar()
     local tool = char and char:FindFirstChildOfClass("Tool")
     print("Tool equipada:", tool and tool.Name or "NENHUMA")
-    if State.AutoEquipTools then
-        local okE, infoE = autoEquipForNode(best)
-        print("Auto equip:", okE, infoE)
-        task.wait(0.3)
-        tool = char and char:FindFirstChildOfClass("Tool")
-        print("Tool após auto equip:", tool and tool.Name or "NENHUMA")
-    end
-    print("IsHarvesting antes:", isGameHarvesting and isGameHarvesting() or "N/A")
 
+    local okE, infoE = autoEquipForNode(best)
+    print("Auto equip:", okE, infoE)
+    task.wait(0.25)
+    tool = char and char:FindFirstChildOfClass("Tool")
+    print("Tool após auto equip:", tool and tool.Name or "NENHUMA")
+
+    -- Trigger methods
     if okIS and InteractionService and type(InteractionService.Replicate) == "function" then
         local ok1, err1 = pcall(function() InteractionService.Replicate(best) end)
-        print("M1 (IS.Replicate):", ok1, err1)
+        print("M1 IS.Replicate:", ok1, err1)
         task.wait(0.8)
-        print("  -> IsHarvesting:", isGameHarvesting and isGameHarvesting() or "N/A", "| HP:", best:GetAttribute("Health"))
+        print("  -> IsHarvesting:", tostring(isGameHarvesting and isGameHarvesting()), "| HP:", best:GetAttribute("Health"))
     end
+
     local ok2, err2 = pcall(function() InteractionRemote:FireServer(best) end)
-    print("M2 (IR.FireServer):", ok2, err2)
+    print("M2 IR.FireServer:", ok2, err2)
     task.wait(0.8)
-    print("  -> IsHarvesting:", isGameHarvesting and isGameHarvesting() or "N/A", "| HP:", best:GetAttribute("Health"))
-    notify("Harvest Test", "Console (Madium).", 5)
+    print("  -> IsHarvesting:", tostring(isGameHarvesting and isGameHarvesting()), "| HP:", best:GetAttribute("Health"))
+
+    -- M3 ProximityPrompt
+    local prompt = best:FindFirstChildWhichIsA("ProximityPrompt", true)
+    if prompt then
+        print("M3 ProximityPrompt encontrado:", prompt:GetFullName())
+        pcall(function() fireproximityprompt(prompt) end)
+        task.wait(0.8)
+        print("  -> IsHarvesting:", tostring(isGameHarvesting and isGameHarvesting()), "| HP:", best:GetAttribute("Health"))
+    end
+
+    -- M4 InteractionService function scan
+    if okIS and InteractionService then
+        print("InteractionService keys:")
+        for k, v in pairs(InteractionService) do
+            if type(v) == "function" then print("  func:", k) end
+        end
+    end
+
+    notify("Harvest Test v13", "Cheque console.", 5)
 end)
 
 isGameHarvesting = function()
@@ -453,42 +519,75 @@ isGameHarvesting = function()
     return v == true
 end
 
+local function getNodePos(node)
+    if not node or not node.Parent then return nil end
+    if node:IsA("BasePart") then return node.Position end
+    if node:IsA("Model") then
+        local p = node.PrimaryPart or node:FindFirstChildWhichIsA("BasePart", true)
+        if p then return p.Position end
+        local ok, pivot = pcall(function() return node:GetPivot() end)
+        if ok then return pivot.Position end
+    end
+    return nil
+end
+
+-- v13: busca em HarvestNode tag + HarvestNodes folder + Models com NodeType
 findNearestHarvestNode = function(maxDist)
     local root = getRoot()
     if not root then return nil, math.huge end
     local best, bestDist = nil, maxDist or math.huge
     local filter = State.HarvestFilter ~= "" and State.HarvestFilter:lower() or nil
-    for _, tag in ipairs(getHarvestTags()) do
-        for _, obj in ipairs(CollectionService:GetTagged(tag)) do
-            if obj.Parent then
-                local hp = obj:GetAttribute("Health")
-                if hp == nil or hp > 0 then
-                    local skip = false
-                    if filter then
-                        local nt = tostring(obj:GetAttribute("NodeType") or obj.Name):lower()
-                        local pt = tostring(translateNodeType(obj:GetAttribute("NodeType") or "")):lower()
-                        if not nt:find(filter, 1, true) and not pt:find(filter, 1, true) then skip = true end
-                    end
-                    if not skip then
-                        local pos = getNodePos(obj)
-                        if pos then local d = flatDist(pos, root.Position) if d < bestDist then bestDist = d; best = obj end end
-                    end
-                end
-            end
+    local seen = {}
+    local function check(obj)
+        if not obj or seen[obj] or not obj.Parent then return end
+        seen[obj] = true
+        local nt = obj:GetAttribute("NodeType")
+        if not nt then return end
+        local hp = obj:GetAttribute("Health")
+        if hp ~= nil and hp <= 0 then return end
+        if filter then
+            local n = tostring(nt or obj.Name):lower()
+            local pt = tostring(translateNodeType(nt or "")):lower()
+            if not n:find(filter, 1, true) and not pt:find(filter, 1, true) then return end
         end
+        local pos = getNodePos(obj)
+        if pos then
+            local d = flatDist(pos, root.Position)
+            if d < bestDist then bestDist = d; best = obj end
+        end
+    end
+    for _, tag in ipairs(getHarvestTags()) do
+        for _, obj in ipairs(CollectionService:GetTagged(tag)) do check(obj) end
+    end
+    local hn = Workspace:FindFirstChild("HarvestNodes")
+    if hn then
+        for _, d in ipairs(hn:GetDescendants()) do
+            if d:IsA("Model") then check(d) end
+        end
+    end
+    for _, d in ipairs(Workspace:GetDescendants()) do
+        if d:IsA("Model") and d:GetAttribute("NodeType") then check(d) end
     end
     return best, bestDist
 end
 
-local function tryHarvestFire(node)
+local function triggerHarvestMulti(node)
+    -- M1: IS.Replicate
     if okIS and InteractionService and type(InteractionService.Replicate) == "function" then
         local ok, err = pcall(function() InteractionService.Replicate(node) end)
         if ok then return true, "IS.Replicate" end
         warn("[Harvest] IS.Replicate erro:", err)
     end
-    local ok, err = pcall(function() InteractionRemote:FireServer(node) end)
-    if ok then return true, "IR.FireServer" end
-    warn("[Harvest] IR.FireServer erro:", err)
+    -- M2: InteractionRemote
+    local ok2, err2 = pcall(function() InteractionRemote:FireServer(node) end)
+    if ok2 then return true, "IR.FireServer" end
+    warn("[Harvest] IR.FireServer erro:", err2)
+    -- M3: ProximityPrompt
+    local prompt = node:FindFirstChildWhichIsA("ProximityPrompt", true)
+    if prompt then
+        local ok3 = pcall(function() fireproximityprompt(prompt) end)
+        if ok3 then return true, "ProxPrompt" end
+    end
     return false, "falhou"
 end
 
@@ -506,855 +605,4 @@ spawnTracked(function()
         local pos = getNodePos(node)
         if not pos then task.wait(0.5); continue end
         if dist <= State.HarvestSafeDist then
-            if State.AutoEquipTools then
-                local okE, infoE = autoEquipForNode(node)
-                if not okE and os.clock() - lastHarvestLog > 5 then
-                    warn("[Harvest] AutoEquip:", infoE)
-                end
-                if okE then task.wait(0.25) end
-            end
-            if os.clock() - lastInteractAt < State.AutoHarvestReclick then task.wait(0.15); continue end
-            lastInteractAt = os.clock()
-            local okFire, method = tryHarvestFire(node)
-            task.wait(0.5)
-            local harvestingNow = isGameHarvesting()
-            if os.clock() - lastHarvestLog > 3 then
-                lastHarvestLog = os.clock()
-                local char = getChar()
-                local tool = char and char:FindFirstChildOfClass("Tool")
-                print(string.format("[Harvest] %s (%s) dist=%.1f via=%s eq=%s harvest=%s",
-                    node.Name, translateNodeType(node:GetAttribute("NodeType")), dist,
-                    tostring(method), tool and tool.Name or "NENHUMA", tostring(harvestingNow)))
-            end
-        elseif State.AutoHarvestTeleport then
-            local target = pos + Vector3.new(0, State.AutoHarvestTeleportH, 0)
-            pcall(function() if root.PivotTo then root:PivotTo(CFrame.new(target)) else root.CFrame = CFrame.new(target) end end)
-            task.wait(0.15)
-        elseif State.AutoHarvestWalk then
-            pcall(function() hum:MoveTo(pos) end)
-        end
-        task.wait(0.2)
-    end
-end)
-
--- ============================================================
--- Target finders
--- ============================================================
-local function getNearbyMobs(maxDist)
-    local list = {}
-    if not okMob or not MobClient then return list end
-    local root = getRoot()
-    if not root then return list end
-    local ok, all = pcall(MobClient.GetAll)
-    if not ok then warn("[Mobs] GetAll:", all) return list end
-    if type(all) ~= "table" then return list end
-    for _, data in pairs(all) do
-        local model = data.Model
-        local inst  = data.Instance
-        if model and model.Parent and inst then
-            local pos = model:GetPivot().Position
-            local d = flatDist(pos, root.Position)
-            if d <= (maxDist or math.huge) then list[#list+1] = { model = model, instance = inst, pos = pos, dist = d } end
-        end
-    end
-    table.sort(list, function(a, b) return a.dist < b.dist end)
-    return list
-end
-
-local function getNearbyPlayers(maxDist, teamCheck)
-    local list = {}
-    local root = getRoot()
-    if not root then return list end
-    for _, p in ipairs(Players:GetPlayers()) do
-        if p == LocalPlayer then continue end
-        if teamCheck and LocalPlayer.Team ~= nil and p.Team == LocalPlayer.Team then continue end
-        local char = p.Character
-        local hrp = char and char:FindFirstChild("HumanoidRootPart")
-        if not hrp then continue end
-        local hum = char:FindFirstChildOfClass("Humanoid")
-        if not hum or hum.Health <= 0 then continue end
-        local d = flatDist(hrp.Position, root.Position)
-        if d <= (maxDist or math.huge) then
-            list[#list+1] = { model = char, instance = char, pos = hrp.Position, dist = d, player = p, hrp = hrp }
-        end
-    end
-    table.sort(list, function(a, b) return a.dist < b.dist end)
-    return list
-end
-
-local function detectWeaponKind()
-    local c = getChar()
-    if not c then return "Punch" end
-    local tool = c:FindFirstChildOfClass("Tool")
-    if not tool then return "Punch" end
-    local n = tool.Name:lower()
-    if n:find("sword") then return "Sword" end
-    if n:find("axe")   then return "Axe"   end
-    if n:find("spear") then return "Spear" end
-    if n:find("great") then return "Greatsword" end
-    if n:find("dagger")then return "Dagger"end
-    return "Punch"
-end
-
--- ============================================================
--- MELEE (mobs) — INTACTO
--- ============================================================
-local MeleeBox = UI.groupbox(Tabs.Combat, "Auto Melee (mobs)", "Left")
-UI.dropdown(MeleeBox, "MeleeKind", {
-    Text = "Kind do ataque",
-    Values = { "Punch", "Sword", "Axe", "Spear", "Greatsword", "Dagger" },
-    Default = "Punch",
-    Callback = function(v) State.MeleeKind = v end,
-})
-UI.button(MeleeBox, "Detectar Kind da arma", function()
-    State.MeleeKind = detectWeaponKind()
-    notify("Melee", "Kind: " .. State.MeleeKind, 3)
-end)
-UI.toggle(MeleeBox, "AutoMeleeToggle", {
-    Text = "Auto Melee", Default = false,
-    Tooltip = "Sem teleport: só anda até o mob. Alcance validado ~6-8 studs.",
-    Callback = function(v) State.AutoMelee = v end,
-})
-UI.toggle(MeleeBox, "MeleeApproachToggle", {
-    Text = "Andar até o mob se longe", Default = true,
-    Callback = function(v) State.MeleeApproach = v end,
-})
-UI.slider(MeleeBox, "MeleeRange", {
-    Text = "Raio de detecção", Default = 500, Min = 20, Max = 2000, Rounding = 0, Suffix = " studs",
-    Callback = function(v) State.MeleeRange = v end,
-})
-UI.slider(MeleeBox, "MeleeWeaponReach", {
-    Text = "Alcance real da arma", Default = 8, Min = 4, Max = 30, Rounding = 0, Suffix = " studs",
-    Callback = function(v) State.MeleeWeaponReach = v end,
-})
-UI.slider(MeleeBox, "MeleeDelay", {
-    Text = "Delay Start->Hit", Default = 0.15, Min = 0.05, Max = 0.6, Rounding = 2, Suffix = "s",
-    Callback = function(v) State.MeleeDelay = v end,
-})
-UI.slider(MeleeBox, "MeleeInterval", {
-    Text = "Intervalo entre golpes", Default = 0.40, Min = 0.15, Max = 2, Rounding = 2, Suffix = "s",
-    Callback = function(v) State.MeleeInterval = v end,
-})
-
-spawnTracked(function()
-    local lastAttackAt = 0
-    while true do
-        if not State.AutoMelee then task.wait(1); continue end
-        local hum = getHum(); local root = getRoot()
-        if not hum or not root or hum.Health <= 0 then task.wait(0.5); continue end
-        if os.clock() - lastAttackAt < State.MeleeInterval then task.wait(0.05); continue end
-        local mobs = getNearbyMobs(State.MeleeRange)
-        if #mobs == 0 then task.wait(0.1); continue end
-        local inReach, tooFar = {}, {}
-        for _, m in ipairs(mobs) do
-            if m.dist <= State.MeleeWeaponReach then inReach[#inReach+1] = m
-            else tooFar[#tooFar+1] = m end
-        end
-        if #inReach > 0 then
-            lastAttackAt = os.clock()
-            local hits = {}
-            for i, m in ipairs(inReach) do if i > 4 then break end hits[#hits+1] = m.instance end
-            local ok, err = pcall(function()
-                MeleeStrikeRemote:FireServer("Start", State.MeleeKind, nil)
-                task.wait(State.MeleeDelay)
-                MeleeStrikeRemote:FireServer("Hit", hits)
-            end)
-            if not ok then warn("[Melee] erro:", err) end
-        elseif State.MeleeApproach and #tooFar > 0 then
-            pcall(function() hum:MoveTo(tooFar[1].pos) end)
-        end
-        task.wait(0.1)
-    end
-end)
-
--- ============================================================
--- KILL AURA (players) — CORRIGIDO
--- ============================================================
-local KillAuraBox = UI.groupbox(Tabs.Combat, "Kill Aura (players)", "Left")
-
-local function stopWalk()
-    local hum = getHum()
-    if hum then pcall(function() hum:Move(Vector3.new()) end) end
-end
-
-UI.toggle(KillAuraBox, "KillAuraToggle", {
-    Text = "Ativar Kill Aura", Default = false,
-    Callback = function(v) State.KillAura = v if not v then stopWalk() end end,
-})
-UI.toggle(KillAuraBox, "KillAuraTeamCheck", { Text = "Ignorar time", Default = true, Callback = function(v) State.KillAuraTeamCheck = v end })
-UI.toggle(KillAuraBox, "KillAuraTeleport", { Text = "Teleport-Hit (players)", Default = false, Tooltip = "Usa PivotTo + delay 0.15s", Callback = function(v) State.KillAuraTeleport = v end })
-UI.slider(KillAuraBox, "KillAuraRange", { Text = "Raio de busca", Default = 500, Min = 20, Max = 2000, Rounding = 0, Suffix = " studs", Callback = function(v) State.KillAuraRange = v end })
-UI.slider(KillAuraBox, "KillAuraReach", { Text = "Alcance real", Default = 8, Min = 4, Max = 30, Rounding = 0, Suffix = " studs", Callback = function(v) State.KillAuraReach = v end })
-UI.slider(KillAuraBox, "KillAuraDelay", { Text = "Delay Start->Hit", Default = 0.15, Min = 0.05, Max = 0.6, Rounding = 2, Suffix = "s", Callback = function(v) State.KillAuraDelay = v end })
-UI.slider(KillAuraBox, "KillAuraInterval", { Text = "Intervalo", Default = 0.40, Min = 0.15, Max = 2, Rounding = 2, Suffix = "s", Callback = function(v) State.KillAuraInterval = v end })
-UI.slider(KillAuraBox, "KillAuraMaxTargets", { Text = "Máx. alvos/golpe", Default = 4, Min = 1, Max = 4, Rounding = 0, Callback = function(v) State.KillAuraMaxTargets = v end })
-
-UI.dropdown(KillAuraBox, "KillAuraMovement", {
-    Text = "Modo de movimento",
-    Values = { "None", "Orbit", "Float", "Spin", "UpDown" },
-    Default = "None",
-    Tooltip = "Orbit: orbita | Float: flutua | Spin: gira | UpDown: sobe/desce",
-    Callback = function(v) State.KillAuraMovement = v end,
-})
-UI.toggle(KillAuraBox, "KillAuraStick", {
-    Text = "Stick (não voltar após teleport)", Default = false,
-    Tooltip = "Fica no alvo até desativar ou alvo sair de alcance",
-    Callback = function(v) State.KillAuraStick = v end,
-})
-
-local function applyKillAuraMovement(root, targetPos, mode)
-    if mode == "None" then return end
-    local t = tick()
-    local base = targetPos + Vector3.new(0, 3, 0)
-    if mode == "Orbit" then
-        local angle = t * 2
-        local r = 5
-        pcall(function() root:PivotTo(CFrame.new(base + Vector3.new(math.cos(angle)*r, 0, math.sin(angle)*r))) end)
-    elseif mode == "Float" then
-        local y = 5 + math.sin(t * 2) * 2
-        pcall(function() root:PivotTo(CFrame.new(targetPos + Vector3.new(0, y, 0))) end)
-    elseif mode == "Spin" then
-        local angle = t * 3
-        local cf = CFrame.new(targetPos) * CFrame.Angles(0, angle, 0) * CFrame.new(0, 0, 5)
-        pcall(function() root:PivotTo(cf) end)
-    elseif mode == "UpDown" then
-        local y = 3 + math.sin(t * 2) * 3
-        pcall(function() root:PivotTo(CFrame.new(targetPos + Vector3.new(0, y, 0))) end)
-    end
-end
-
-spawnTracked(function()
-    local lastKillAuraAt = 0
-    local originalCF = nil
-    while true do
-        if not State.KillAura then
-            if originalCF and getRoot() then pcall(function() getRoot().CFrame = originalCF end) end
-            originalCF = nil
-            task.wait(1); continue
-        end
-        local hum = getHum(); local root = getRoot()
-        if not hum or not root or hum.Health <= 0 then task.wait(0.5); continue end
-        if os.clock() - lastKillAuraAt < State.KillAuraInterval then task.wait(0.05); continue end
-
-        local plist = getNearbyPlayers(State.KillAuraRange, State.KillAuraTeamCheck)
-        if #plist == 0 then
-            if originalCF and root and root.Parent then pcall(function() root.CFrame = originalCF end) end
-            originalCF = nil
-            task.wait(0.1); continue
-        end
-        local target = plist[1]
-        if not target or not target.hrp or not target.hrp.Parent then task.wait(0.1); continue end
-
-        if State.KillAuraTeleport then
-            lastKillAuraAt = os.clock()
-            if not originalCF then originalCF = root.CFrame end
-            pcall(function() MeleeStrikeRemote:FireServer("Start", State.MeleeKind, nil) end)
-            task.wait(State.KillAuraDelay)
-            local tpOk = pcall(function()
-                if root.PivotTo then root:PivotTo(CFrame.new(target.pos + Vector3.new(0, 3, 0)))
-                else root.CFrame = CFrame.new(target.pos + Vector3.new(0, 3, 0)) end
-            end)
-            task.wait(0.15)
-            if tpOk and target.hrp and target.hrp.Parent then
-                pcall(function() MeleeStrikeRemote:FireServer("Hit", { target.instance }) end)
-            end
-            task.wait(0.12)
-            if State.KillAuraStick then
-                if State.KillAuraMovement ~= "None" then applyKillAuraMovement(root, target.pos, State.KillAuraMovement) end
-            else
-                if originalCF and root and root.Parent then pcall(function() root.CFrame = originalCF end) end
-                originalCF = nil
-            end
-        else
-            local inReach, tooFar = {}, {}
-            for _, t in ipairs(plist) do
-                if t.dist <= State.KillAuraReach then inReach[#inReach+1] = t
-                else tooFar[#tooFar+1] = t end
-            end
-            if #inReach > 0 then
-                lastKillAuraAt = os.clock()
-                local hits = {}
-                for i, t in ipairs(inReach) do if i > State.KillAuraMaxTargets then break end hits[#hits+1] = t.instance end
-                local ok, err = pcall(function()
-                    MeleeStrikeRemote:FireServer("Start", State.MeleeKind, nil)
-                    task.wait(State.KillAuraDelay)
-                    MeleeStrikeRemote:FireServer("Hit", hits)
-                end)
-                if not ok then warn("[KillAura] erro:", err) end
-            elseif #tooFar > 0 then
-                pcall(function() hum:MoveTo(tooFar[1].pos) end)
-            end
-        end
-        task.wait(0.1)
-    end
-end)
-
--- ============================================================
--- AIMBOT
--- ============================================================
-local AimBox = UI.groupbox(Tabs.Combat, "Aimbot", "Right")
-local AimbotRenderBound = false
-local aimbotRenderStep
-
-local AimbotToggle = UI.toggle(AimBox, "AimbotToggle", {
-    Text = "Ativar Aimbot (master)", Default = false,
-    Callback = function(v)
-        State.Aimbot = v
-        if v then
-            if not AimbotRenderBound then
-                local ok, err = pcall(function()
-                    RunService:BindToRenderStep("FatedRealmsAimbot", Enum.RenderPriority.Camera.Value + 1, aimbotRenderStep)
-                end)
-                AimbotRenderBound = ok
-                if not ok then warn("[Aimbot] BindToRenderStep:", err) end
-            end
-        else
-            if AimbotRenderBound then
-                pcall(function() RunService:UnbindFromRenderStep("FatedRealmsAimbot") end)
-                AimbotRenderBound = false
-            end
-        end
-    end,
-})
-
-local AimbotKeyPicker
-if AimbotToggle then
-    local ok, res = pcall(function()
-        return AimbotToggle:AddKeyPicker("AimbotKey", {
-            Default = "MB2",
-            Mode = "Toggle",
-            Text = "MB2 = toggle",
-        })
-    end)
-    if ok then AimbotKeyPicker = res
-    else warn("[Aimbot] AddKeyPicker:", res) end
-end
-
-UI.slider(AimBox, "AimbotFOV", { Text = "FOV", Default = 150, Min = 0, Max = 1000, Rounding = 0, Suffix = " px", Callback = function(v) State.AimbotFOV = v end })
-UI.slider(AimBox, "AimbotSmooth", { Text = "Suavidade", Default = 0.35, Min = 0.01, Max = 1, Rounding = 2, Callback = function(v) State.AimbotSmooth = v end })
-UI.dropdown(AimBox, "AimbotPart", { Text = "Parte", Values = { "Head", "HumanoidRootPart", "UpperTorso" }, Default = "Head", Callback = function(v) State.AimbotPart = v end })
-UI.toggle(AimBox, "AimbotTeamCheck", { Text = "Ignorar time", Default = true, Callback = function(v) State.AimbotTeamCheck = v end })
-UI.toggle(AimBox, "AimbotWallCheck", { Text = "Wall check (Raycast)", Default = true, Callback = function(v) State.AimbotWallCheck = v end })
-
-local rayParams = RaycastParams.new()
-rayParams.FilterType = Enum.RaycastFilterType.Exclude
-
-local function aimbotKeyDown()
-    if not AimbotKeyPicker then return true end
-    local ok, state = pcall(function() return AimbotKeyPicker:GetState() end)
-    if not ok then warn("[Aimbot] KeyPicker:", state) return false end
-    return state == true
-end
-
-local function getClosestPlayer()
-    local closest, shortest = nil, State.AimbotFOV
-    local mouse = UserInputService:GetMouseLocation()
-    local cam = getCamera()
-    if not cam then return nil end
-    for _, p in ipairs(Players:GetPlayers()) do
-        if p == LocalPlayer then continue end
-        local char = p.Character
-        if not char then continue end
-        if State.AimbotTeamCheck and LocalPlayer.Team ~= nil and p.Team == LocalPlayer.Team then continue end
-        local part = char:FindFirstChild(State.AimbotPart)
-        if not part then continue end
-        local pos, onScreen = cam:WorldToScreenPoint(part.Position)
-        if not onScreen then continue end
-        local d = (Vector2.new(pos.X, pos.Y) - mouse).Magnitude
-        if d > shortest then continue end
-        if State.AimbotWallCheck then
-            rayParams.FilterDescendantsInstances = { LocalPlayer.Character }
-            local dir = part.Position - cam.CFrame.Position
-            local dist = dir.Magnitude
-            if dist > 0 then
-                local res = Workspace:Raycast(cam.CFrame.Position, dir.Unit * dist, rayParams)
-                if res and not res.Instance:IsDescendantOf(char) then continue end
-            end
-        end
-        shortest = d; closest = p
-    end
-    return closest
-end
-
-aimbotRenderStep = function()
-    if not State.Aimbot then return end
-    if not aimbotKeyDown() then return end
-    local cam = getCamera()
-    if not cam then return end
-    local target = getClosestPlayer()
-    if not target then return end
-    local part = target.Character and target.Character:FindFirstChild(State.AimbotPart)
-    if not part then return end
-    cam.CFrame = cam.CFrame:Lerp(CFrame.new(cam.CFrame.Position, part.Position), State.AimbotSmooth)
-end
-
--- ============================================================
--- ESP — COMPLETO (v11 mantido)
--- ============================================================
-local ESPFolder = Instance.new("Folder")
-ESPFolder.Name = "FatedRealms_ESP"
-ESPFolder.Parent = Workspace
-
-local ESPPool = { highlights = {}, billboards = {} }
-local ESPEntries = {}
-local ESP_POOL_MAX = 100
-
-spawnTracked(function()
-    while true do
-        task.wait(2)
-        if not ESPFolder or not ESPFolder.Parent then
-            ESPFolder = Instance.new("Folder")
-            ESPFolder.Name = "FatedRealms_ESP"
-            ESPFolder.Parent = Workspace
-            ESPPool.highlights = {}
-            ESPPool.billboards = {}
-            ESPEntries = {}
-        end
-    end
-end)
-
-local function acquireESP(target, color, textColor, text, showText)
-    local e = ESPEntries[target]
-    if not e then
-        local hl = table.remove(ESPPool.highlights)
-        if not hl then
-            hl = Instance.new("Highlight")
-            hl.FillTransparency = 0.7
-            hl.OutlineTransparency = 0
-            hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-            hl.Parent = ESPFolder
-        end
-        hl.Adornee = target
-        hl.FillColor = color
-        hl.OutlineColor = color
-        hl.Enabled = true
-
-        local bb = table.remove(ESPPool.billboards)
-        if not bb then
-            bb = Instance.new("BillboardGui")
-            bb.Size = UDim2.new(0, 200, 0, 40)
-            bb.StudsOffset = Vector3.new(0, 4, 0)
-            bb.AlwaysOnTop = true
-            local lbl = Instance.new("TextLabel")
-            lbl.Size = UDim2.new(1, 0, 1, 0)
-            lbl.BackgroundTransparency = 1
-            lbl.TextStrokeTransparency = 0.5
-            lbl.Font = Enum.Font.SourceSansBold
-            lbl.TextSize = 14
-            lbl.Parent = bb
-            bb.Parent = ESPFolder
-        end
-        local bbPart = getAdorneePart(target)
-        bb.Adornee = bbPart or target
-        bb.Enabled = showText
-        local lbl = bb:FindFirstChildWhichIsA("TextLabel")
-        if lbl then lbl.TextColor3 = textColor lbl.Text = text end
-
-        e = { highlight = hl, billboard = bb, label = lbl }
-        ESPEntries[target] = e
-    else
-        e.highlight.FillColor = color
-        e.highlight.OutlineColor = color
-        e.highlight.Enabled = true
-        e.billboard.Enabled = showText
-        if e.label then e.label.TextColor3 = textColor e.label.Text = text end
-    end
-end
-
-local function releaseESP(target)
-    local e = ESPEntries[target]
-    if e then
-        if e.highlight then
-            e.highlight.Adornee = nil
-            e.highlight.Enabled = false
-            if #ESPPool.highlights < ESP_POOL_MAX then ESPPool.highlights[#ESPPool.highlights+1] = e.highlight
-            else pcall(function() e.highlight:Destroy() end) end
-        end
-        if e.billboard then
-            e.billboard.Adornee = nil
-            e.billboard.Enabled = false
-            if #ESPPool.billboards < ESP_POOL_MAX then ESPPool.billboards[#ESPPool.billboards+1] = e.billboard
-            else pcall(function() e.billboard:Destroy() end) end
-        end
-        ESPEntries[target] = nil
-    end
-end
-
-local function buildText(name, dist, health)
-    local t = ""
-    if State.ESPShowName then t = t .. name end
-    if State.ESPShowDistance then t = t .. (t ~= "" and " " or "") .. string.format("[%dm]", dist) end
-    if State.ESPShowHealth and health then t = t .. (t ~= "" and " " or "") .. string.format("HP:%s", tostring(health)) end
-    return t
-end
-
-local wsCache = { data = {}, ts = 0 }
-local function getWsDescendants()
-    if os.clock() - wsCache.ts < 15 then return wsCache.data end
-    wsCache.data = Workspace:GetDescendants()
-    wsCache.ts = os.clock()
-    return wsCache.data
-end
-local function invalidateWsCache() wsCache.ts = 0 end
-
-local customCache = {}
-local lastCustomScan = 0
-local function refreshCustomCache()
-    if os.clock() - lastCustomScan < 10 then return customCache end
-    lastCustomScan = os.clock()
-    customCache = {}
-    local names = State.ESPCustomNames or {}
-    if #names == 0 then return customCache end
-    for _, obj in ipairs(getWsDescendants()) do
-        if obj:IsA("Model") or obj:IsA("BasePart") then
-            local lower = obj.Name:lower()
-            for _, n in ipairs(names) do
-                if lower:find(n:lower(), 1, true) then customCache[#customCache+1] = obj break end
-            end
-        end
-    end
-    return customCache
-end
-
-local function shouldShowText() return State.ESPShowName or State.ESPShowDistance or State.ESPShowHealth end
-
-spawnTracked(function()
-    while true do
-        local anyOn = State.ESPPlayers or State.ESPMobs or State.ESPNodes or State.ESPCustom
-        if not anyOn then
-            for target, _ in pairs(ESPEntries) do releaseESP(target) end
-            task.wait(1); continue
-        end
-        local root = getRoot()
-        if not root then task.wait(0.5); continue end
-        local myPos = root.Position
-        local seen = {}
-        local showText = shouldShowText()
-
-        local okRun, errRun = xpcall(function()
-            if State.ESPPlayers then
-                for _, p in ipairs(Players:GetPlayers()) do
-                    if p == LocalPlayer then continue end
-                    local char = p.Character
-                    local hrp = char and char:FindFirstChild("HumanoidRootPart")
-                    if hrp then
-                        local dist = (hrp.Position - myPos).Magnitude
-                        if dist <= State.ESPMaxDistance then
-                            seen[char] = true
-                            local hum = char:FindFirstChildOfClass("Humanoid")
-                            local hp = hum and math.floor(hum.Health) or nil
-                            acquireESP(char, State.ESPPlayersColor, State.ESPPlayersText, buildText(p.Name, dist, hp), showText)
-                        end
-                    end
-                end
-            end
-            if State.ESPMobs and okMob and MobClient then
-                local ok, all = pcall(MobClient.GetAll)
-                if ok and type(all) == "table" then
-                    for _, data in pairs(all) do
-                        local model = data.Model
-                        if model and model.Parent then
-                            local pos = model:GetPivot().Position
-                            local dist = (pos - myPos).Magnitude
-                            if dist <= State.ESPMaxDistance then
-                                seen[model] = true
-                                local hum = model:FindFirstChildOfClass("Humanoid")
-                                local hp = hum and math.floor(hum.Health) or nil
-                                acquireESP(model, State.ESPMobsColor, State.ESPMobsText, buildText(model.Name, dist, hp), showText)
-                            end
-                        end
-                    end
-                end
-            end
-            if State.ESPNodes then
-                local shown = 0
-                local filters = parseMultiFilter(State.ESPNodesFilter)
-                for _, tag in ipairs(getHarvestTags()) do
-                    for _, obj in ipairs(CollectionService:GetTagged(tag)) do
-                        if shown >= State.ESPMaxNodes then break end
-                        if obj.Parent then
-                            local skip = false
-                            if filters then
-                                local nt = tostring(obj:GetAttribute("NodeType") or obj.Name):lower()
-                                local pt = tostring(translateNodeType(obj:GetAttribute("NodeType") or "")):lower()
-                                local matched = false
-                                for _, term in ipairs(filters) do
-                                    if nt:find(term, 1, true) or pt:find(term, 1, true) then matched = true break end
-                                end
-                                if not matched then skip = true end
-                            end
-                            if not skip then
-                                local pos = getNodePos(obj)
-                                if pos then
-                                    local dist = (pos - myPos).Magnitude
-                                    if dist <= State.ESPMaxDistance then
-                                        local hp = obj:GetAttribute("Health")
-                                        local maxHp = obj:GetAttribute("MaxHealth")
-                                        local healthText = (hp and maxHp) and string.format("%d/%d", hp, maxHp) or hp
-                                        local nt = obj:GetAttribute("NodeType") or obj.Name
-                                        local nodeName = translateNodeType(nt)
-                                        seen[obj] = true
-                                        acquireESP(obj, State.ESPNodesColor, State.ESPNodesText, buildText(nodeName, dist, healthText), showText)
-                                        shown = shown + 1
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-            if State.ESPCustom and State.ESPCustomNames and #State.ESPCustomNames > 0 then
-                local customs = refreshCustomCache()
-                for _, obj in ipairs(customs) do
-                    if obj.Parent then
-                        local pos = obj:IsA("Model") and obj:GetPivot().Position or obj.Position
-                        local dist = (pos - myPos).Magnitude
-                        if dist <= State.ESPMaxDistance then
-                            seen[obj] = true
-                            acquireESP(obj, State.ESPCustomColor, State.ESPCustomText, buildText(obj.Name, dist, nil), showText)
-                        end
-                    end
-                end
-            end
-        end, function(e) warn("[ESP] erro:", e) end)
-
-        if okRun then
-            for target, _ in pairs(ESPEntries) do
-                if not seen[target] or not target.Parent then releaseESP(target) end
-            end
-        end
-        task.wait(0.3)
-    end
-end)
-
--- ESP UI
-local ESPGroup = UI.groupbox(Tabs.ESP, "Jogadores", "Left")
-UI.toggle(ESPGroup, "ESPPlayers", { Text = "ESP Jogadores", Default = false, Callback = function(v) State.ESPPlayers = v end })
-UI.colorDropdown(ESPGroup, "ESPPCol", State.ESPPlayersColor, "Cor", function(v) State.ESPPlayersColor = v end)
-UI.colorDropdown(ESPGroup, "ESPPTxt", State.ESPPlayersText, "Cor do Texto", function(v) State.ESPPlayersText = v end)
-
-local ESPMobGroup = UI.groupbox(Tabs.ESP, "Mobs", "Left")
-UI.toggle(ESPMobGroup, "ESPMobs", { Text = "ESP Mobs", Default = false, Callback = function(v) State.ESPMobs = v end })
-UI.colorDropdown(ESPMobGroup, "ESPMCol", State.ESPMobsColor, "Cor", function(v) State.ESPMobsColor = v end)
-UI.colorDropdown(ESPMobGroup, "ESPMTxt", State.ESPMobsText, "Cor do Texto", function(v) State.ESPMobsText = v end)
-
-local ESPNodeGroup = UI.groupbox(Tabs.ESP, "Recursos Coletáveis", "Right")
-UI.toggle(ESPNodeGroup, "ESPNodes", { Text = "ESP Recursos", Default = false, Callback = function(v) State.ESPNodes = v end })
-UI.colorDropdown(ESPNodeGroup, "ESPNCol", State.ESPNodesColor, "Cor", function(v) State.ESPNodesColor = v end)
-UI.colorDropdown(ESPNodeGroup, "ESPNTxt", State.ESPNodesText, "Cor do Texto", function(v) State.ESPNodesText = v end)
-UI.input(ESPNodeGroup, "ESPNodesFilter", { Text = "Filtrar (multi-termo vírgula)", Default = "", Placeholder = "ex: ouro, madeira, pedra", Callback = function(v) State.ESPNodesFilter = v end })
-UI.slider(ESPNodeGroup, "ESPMaxNodes", { Text = "Máx. recursos visíveis", Default = 150, Min = 10, Max = 400, Rounding = 0, Callback = function(v) State.ESPMaxNodes = v end })
-
-local ESPCustomGroup = UI.groupbox(Tabs.ESP, "Custom (nome)", "Right")
-UI.toggle(ESPCustomGroup, "ESPCustom", { Text = "ESP Custom", Default = false, Callback = function(v) State.ESPCustom = v end })
-UI.input(ESPCustomGroup, "ESPCustomNames", {
-    Text = "Nomes (vírgula)", Default = "", Placeholder = "ex: Ore, Chest",
-    Callback = function(v)
-        local list = {}
-        for word in v:gmatch("[^,]+") do
-            local trimmed = word:match("^%s*(.-)%s*$")
-            if trimmed ~= "" then list[#list+1] = trimmed end
-        end
-        State.ESPCustomNames = list
-        invalidateWsCache()
-    end,
-})
-UI.colorDropdown(ESPCustomGroup, "ESPCCol", State.ESPCustomColor, "Cor", function(v) State.ESPCustomColor = v end)
-UI.colorDropdown(ESPCustomGroup, "ESPCTxt", State.ESPCustomText, "Cor do Texto", function(v) State.ESPCustomText = v end)
-
-local ESPConfigGroup = UI.groupbox(Tabs.ESP, "Config Global", "Left")
-UI.slider(ESPConfigGroup, "ESPMaxDist", { Text = "Distância máx.", Default = 2000, Min = 50, Max = 20000, Rounding = 0, Suffix = " studs", Callback = function(v) State.ESPMaxDistance = v end })
-UI.toggle(ESPConfigGroup, "ESPSName", { Text = "Mostrar nome", Default = true, Callback = function(v) State.ESPShowName = v end })
-UI.toggle(ESPConfigGroup, "ESPSDist", { Text = "Mostrar distância", Default = true, Callback = function(v) State.ESPShowDistance = v end })
-UI.toggle(ESPConfigGroup, "ESPSHealth", { Text = "Mostrar vida", Default = true, Callback = function(v) State.ESPShowHealth = v end })
-UI.button(ESPConfigGroup, "Limpar todos os ESP", function()
-    for target, _ in pairs(ESPEntries) do releaseESP(target) end
-    notify("ESP", "Limpo.", 2)
-end)
-
--- ============================================================
--- SKILLS
--- ============================================================
-local SkillBox = UI.groupbox(Tabs.Skill, "Skill Tree", "Left")
-UI.button(SkillBox, "Listar nodes (console)", function()
-    if not okSkill or not SkillService then notify("Skills", "SkillService indisponível.", 3) return end
-    local ok, graph = pcall(SkillService.GetGraph)
-    if not ok or type(graph) ~= "table" then notify("Skills", "Grafo indisponível.", 3) return end
-    local nodes = graph.Nodes or {}
-    local count = 0
-    print("===== SKILL NODES =====")
-    for id, node in pairs(nodes) do
-        count = count + 1
-        local kind = type(node) == "table" and node.Kind or "?"
-        local skill = type(node) == "table" and (node.Skill or node.Id) or "?"
-        print(string.format("%-40s  kind=%-12s  skill=%s", tostring(id), tostring(kind), tostring(skill)))
-    end
-    print("Total:", count)
-    notify("Skills", count .. " nodes.", 4)
-end)
-UI.toggle(SkillBox, "AutoSkillBuyToggle", { Text = "Auto Comprar Skills", Default = false, Callback = function(v) State.AutoSkillBuy = v end })
-UI.slider(SkillBox, "SkillBuyDelay", { Text = "Delay entre compras", Default = 0.15, Min = 0.10, Max = 1.0, Rounding = 2, Suffix = "s", Callback = function(v) State.SkillBuyDelay = v end })
-
-spawnTracked(function()
-    local unavailableSkills = {}
-    local lastSkillBuyAt = 0
-    local lastResetAt = os.clock()
-    while true do
-        if not State.AutoSkillBuy then unavailableSkills = {} task.wait(1); continue end
-        if not okSkill or not SkillService then task.wait(1); continue end
-        if os.clock() - lastSkillBuyAt < State.SkillBuyDelay then task.wait(0.05); continue end
-        if os.clock() - lastResetAt > 60 then unavailableSkills = {} lastResetAt = os.clock() end
-        local ok, state = pcall(SkillService.GetState, LocalPlayer)
-        if not ok then warn("[Skill] GetState:", state) task.wait(0.5); continue end
-        if not state then task.wait(0.2); continue end
-        local owned = state.Owned or {}
-        local nodes = state.Nodes or {}
-        local target
-        for id, node in pairs(nodes) do
-            if not owned[id] and not unavailableSkills[id] then
-                target = { id = id, skillId = node.Skill or node.Id or id }
-                break
-            end
-        end
-        if not target then task.wait(0.5); continue end
-        lastSkillBuyAt = os.clock()
-        local ok2, res = pcall(function() return SkillTreeRemote:InvokeServer("Buy", target.skillId) end)
-        if ok2 and res == true then unavailableSkills = {}
-        else
-            if not ok2 then warn("[Skill] erro:", res) end
-            unavailableSkills[target.id] = true
-        end
-        task.wait(0.15)
-    end
-end)
-
--- ============================================================
--- PLAYER
--- ============================================================
-local PlayerBox = UI.groupbox(Tabs.Player, "Movimento", "Left")
-UI.slider(PlayerBox, "WalkSpeed", {
-    Text = "WalkSpeed (override)", Default = 16, Min = 16, Max = 300, Rounding = 0,
-    Callback = function(v)
-        State.WalkSpeed = v
-        local hum = getHum()
-        if hum then pcall(function() hum.WalkSpeed = v end) end
-    end,
-})
-UI.input(PlayerBox, "WalkSpeedInput", {
-    Text = "WalkSpeed (input direto)", Default = "16", Placeholder = "16-300",
-    Callback = function(v)
-        local n = tonumber(v)
-        if n and n >= 16 and n <= 500 then
-            State.WalkSpeed = n
-            local hum = getHum()
-            if hum then pcall(function() hum.WalkSpeed = n end) end
-        end
-    end,
-})
-UI.button(PlayerBox, "Resetar WalkSpeed (16)", function()
-    State.WalkSpeed = 16
-    local hum = getHum()
-    if hum then pcall(function() hum.WalkSpeed = 16 end) end
-    notify("Player", "WalkSpeed resetado.", 2)
-end)
-UI.slider(PlayerBox, "JumpPower", {
-    Text = "JumpPower", Default = 50, Min = 50, Max = 500, Rounding = 0,
-    Callback = function(v)
-        State.JumpPower = v
-        local hum = getHum()
-        if hum then pcall(function() hum.JumpPower = v hum.UseJumpPower = true end) end
-    end,
-})
-UI.button(PlayerBox, "Resetar JumpPower (50)", function()
-    State.JumpPower = 50
-    local hum = getHum()
-    if hum then pcall(function() hum.JumpPower = 50 hum.UseJumpPower = true end) end
-    notify("Player", "JumpPower resetado.", 2)
-end)
-UI.toggle(PlayerBox, "InfiniteStaminaToggle", {
-    Text = "Stamina Infinita", Default = false,
-    Callback = function(v)
-        State.InfiniteStamina = v
-        if v then
-            spawnTracked(function()
-                while State.InfiniteStamina do
-                    local okData = false
-                    if okWrap and PlayerWrapper then
-                        local wrapper = PlayerWrapper.GetClient()
-                        local charData = wrapper and wrapper:GetCurrentCharacterData()
-                        if charData and charData.Set then
-                            pcall(function() charData:Set("Stamina", 999) end)
-                            okData = true
-                        end
-                    end
-                    if not okData then
-                        local hum = getHum()
-                        if hum then
-                            pcall(function() hum.Stamina = 100 end)
-                            pcall(function() if hum.SetAttribute then hum:SetAttribute("Stamina", 100) end end)
-                        end
-                    end
-                    task.wait(0.2)
-                end
-            end)
-        end
-    end,
-})
-UI.button(PlayerBox, "Debug: mostrar estado", function()
-    local hum = getHum()
-    local root = getRoot()
-    local vel = root and root.Velocity.Magnitude or 0
-    notify("Player", string.format("WS:%s | Vel:%.1f | JP:%s",
-        tostring(hum and hum.WalkSpeed or "nil"), vel,
-        tostring(hum and hum.JumpPower or "nil")), 6)
-end)
-
--- ============================================================
--- UTIL
--- ============================================================
-local UtilBox = UI.groupbox(Tabs.Util, "Ações", "Left")
-UI.button(UtilBox, "Limpar Waypoint", function()
-    local ok, err = pcall(function() WaypointRemote:FireServer(nil) end)
-    if ok then notify("Waypoint", "Limpo.", 2) else notify("Waypoint", "Falhou: " .. tostring(err), 3) end
-end)
-UI.button(UtilBox, "Despawn do slot", function()
-    local ok, res = pcall(function() return DespawnSlotRemote:InvokeServer() end)
-    if ok then notify("Despawn", "Enviado: " .. tostring(res), 2) else notify("Despawn", "Falhou: " .. tostring(res), 3) end
-end)
-UI.button(UtilBox, "Respawn", function()
-    local ok, res = pcall(function() return RespawnRemote:InvokeServer(1) end)
-    if ok then notify("Respawn", "Enviado: " .. tostring(res), 2) else notify("Respawn", "Falhou: " .. tostring(res), 3) end
-end)
-
-local AntiAFKBox = UI.groupbox(Tabs.Util, "Anti-AFK", "Left")
-UI.toggle(AntiAFKBox, "AntiAFKToggle", {
-    Text = "Anti-AFK automático", Default = true,
-    Tooltip = "VirtualUser (safe). Nunca usamos AFKEvent (kicka pro menu).",
-    Callback = function(v)
-        State.AntiAFK = v
-        setupAntiAFK()
-        notify("Anti-AFK", v and "Ativado." or "Desativado.", 2)
-    end,
-})
-
--- ============================================================
--- UI TAB + DIAGNÓSTICO
--- ============================================================
-pcall(function() ThemeManager:ApplyToTab(Tabs.UI) end)
-pcall(function() SaveManager:BuildConfigSection(Tabs.UI) end)
-pcall(function() SaveManager:LoadAutoloadConfig() end)
-
-spawnTracked(function()
-    task.wait(2)
-    print("===== FATED REALMS HELPER v12 =====")
-    print("HarvestClient:", okHarvest and HarvestClient ~= nil)
-    print("MobClient:", okMob and MobClient ~= nil)
-    print("SkillService:", okSkill and SkillService ~= nil)
-    print("InteractionService:", okIS and InteractionService ~= nil)
-    print("HarvestNodeClient:", okHN and HarvestNodeClient ~= nil)
-    print("HarvestNodes (tag):", #CollectionService:GetTagged("HarvestNode"))
-    print("AimbotKeyPicker:", AimbotKeyPicker ~= nil)
-end)
-
-notify("Fated Realms v12",
-    "RightCtrl abre/fecha. Auto Equip + Replicate fix + Kill Aura ok.", 7)
+            if State
