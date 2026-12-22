@@ -1,13 +1,14 @@
 -- ============================================================
--- Fated Realms Helper v6
--- v5 + Fixes:
---   - AddColorPicker Transparency=0 (crash fix)
---   - Auto Harvest via CollectionService tag "HarvestNode"
---   - Removido Teleport-Hit do Auto Melee
---   - Aimbot com Raycast (substitui FindPartOnRay)
---   - Anti-AFK toggle no Util
---   - ESP de Nós via tag + NodeType + Health
---   - Diagnóstico de nós no Farm
+-- Fated Realms Helper v7
+-- v6 + Fixes:
+--   - UI 100% defensiva (pcall em todo Add*) — se ColorPicker crashar,
+--     cai para input hex e o resto continua
+--   - Auto Harvest: modo Teleport + safeDist configurável + filtro
+--     por NodeType (Ore/Tree/Bush/Fruit/Custom) + debug logging
+--   - Aimbot: keypicker em Groupbox + BindToRenderStep + log
+--   - Kill Aura: debug + tentativa Character/HRP
+--   - ESP: range default 2000, max 20000, todos os tipos com fallback
+--   - Auto Melee (mobs): idêntico ao v6 — NÃO MEXIDO
 -- ============================================================
 local repo = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/"
 local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
@@ -17,8 +18,8 @@ local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
 ThemeManager:SetLibrary(Library)
 SaveManager:SetLibrary(Library)
 SaveManager:IgnoreThemeSettings()
-ThemeManager:SetFolder("FatedRealmsV6")
-SaveManager:SetFolder("FatedRealmsV6/Game")
+ThemeManager:SetFolder("FatedRealmsV7")
+SaveManager:SetFolder("FatedRealmsV7/Game")
 
 local Players           = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -49,68 +50,73 @@ local okSkill, SkillService    = pcall(Sonar, "SkillService")
 -- ============================================================
 local State = {
     -- Farm
-    AutoHarvest        = false,
-    AutoHarvestRange   = 60,
-    AutoHarvestWalk    = true,
-    AutoHarvestReclick = 1.2,
-    -- Melee (mobs)
-    AutoMelee          = false,
-    MeleeKind          = "Punch",
-    MeleeRange         = 500,
-    MeleeWeaponReach   = 8,
-    MeleeDelay         = 0.15,
-    MeleeInterval      = 0.40,
-    MeleeApproach      = true,
+    AutoHarvest          = false,
+    AutoHarvestRange     = 120,
+    AutoHarvestWalk      = true,
+    AutoHarvestTeleport  = false,
+    AutoHarvestTeleportH = 3,
+    AutoHarvestReclick   = 1.2,
+    HarvestSafeDist      = 5,
+    HarvestFilter        = "",
+    -- Melee (mobs) — NÃO MEXER
+    AutoMelee            = false,
+    MeleeKind            = "Punch",
+    MeleeRange           = 500,
+    MeleeWeaponReach     = 8,
+    MeleeDelay           = 0.15,
+    MeleeInterval        = 0.40,
+    MeleeApproach        = true,
     -- Kill Aura (players)
-    KillAura           = false,
-    KillAuraRange      = 500,
-    KillAuraReach      = 8,
-    KillAuraDelay      = 0.15,
-    KillAuraInterval   = 0.40,
-    KillAuraTeleport   = false,
-    KillAuraTeamCheck  = true,
-    KillAuraMaxTargets = 4,
+    KillAura             = false,
+    KillAuraRange        = 500,
+    KillAuraReach        = 8,
+    KillAuraDelay        = 0.15,
+    KillAuraInterval     = 0.40,
+    KillAuraTeleport     = false,
+    KillAuraTeamCheck    = true,
+    KillAuraMaxTargets   = 4,
     -- Skill
-    AutoSkillBuy       = false,
-    SkillBuyDelay      = 0.15,
+    AutoSkillBuy         = false,
+    SkillBuyDelay        = 0.15,
     -- Aimbot
-    Aimbot             = false,
-    AimbotFOV          = 150,
-    AimbotSmooth       = 0.35,
-    AimbotPart         = "Head",
-    AimbotTeamCheck    = true,
-    AimbotWallCheck    = true,
+    Aimbot               = false,
+    AimbotFOV            = 150,
+    AimbotSmooth         = 0.35,
+    AimbotPart           = "Head",
+    AimbotTeamCheck      = true,
+    AimbotWallCheck      = true,
     -- Player
-    WalkSpeed          = 16,
+    WalkSpeed            = 16,
     -- Anti-AFK
-    AntiAFK            = true,
+    AntiAFK              = true,
     -- ESP
-    ESPPlayers         = false,
-    ESPPlayersColor    = Color3.fromRGB(255, 60, 60),
-    ESPPlayersText     = Color3.fromRGB(255, 255, 255),
-    ESPMobs            = false,
-    ESPMobsColor       = Color3.fromRGB(255, 165, 0),
-    ESPMobsText        = Color3.fromRGB(255, 255, 255),
-    ESPNodes           = false,
-    ESPNodesColor      = Color3.fromRGB(60, 255, 120),
-    ESPNodesText       = Color3.fromRGB(180, 255, 200),
-    ESPCustom          = false,
-    ESPCustomColor     = Color3.fromRGB(0, 200, 255),
-    ESPCustomText      = Color3.fromRGB(0, 255, 255),
-    ESPCustomNames     = {},
-    ESPMaxDistance     = 500,
-    ESPShowName        = true,
-    ESPShowDistance    = true,
-    ESPShowHealth      = true,
-    ESPMaxNodes        = 100,
+    ESPPlayers           = false,
+    ESPPlayersColor      = Color3.fromRGB(255, 60, 60),
+    ESPPlayersText       = Color3.fromRGB(255, 255, 255),
+    ESPMobs              = false,
+    ESPMobsColor         = Color3.fromRGB(255, 165, 0),
+    ESPMobsText          = Color3.fromRGB(255, 255, 255),
+    ESPNodes             = false,
+    ESPNodesColor        = Color3.fromRGB(60, 255, 120),
+    ESPNodesText         = Color3.fromRGB(180, 255, 200),
+    ESPNodesFilter       = "",
+    ESPCustom            = false,
+    ESPCustomColor       = Color3.fromRGB(0, 200, 255),
+    ESPCustomText        = Color3.fromRGB(0, 255, 255),
+    ESPCustomNames       = {},
+    ESPMaxDistance       = 2000,
+    ESPShowName          = true,
+    ESPShowDistance      = true,
+    ESPShowHealth        = true,
+    ESPMaxNodes          = 150,
 }
 
 -- ============================================================
--- WINDOW
+-- WINDOW / TABS
 -- ============================================================
 local Window = Library:CreateWindow({
-    Title  = "Fated Realms Helper v6",
-    Footer = "v6 - harvest fix + UI restore",
+    Title  = "Fated Realms Helper v7",
+    Footer = "v7 - UI fix + harvest + esp",
     ToggleKeybind = Enum.KeyCode.RightControl,
     Center = true, AutoShow = true, Resizable = true,
 })
@@ -137,13 +143,11 @@ local function getHum()
     local c = getChar()
     return c and c:FindFirstChildOfClass("Humanoid")
 end
-local function notify(t, d, s) Library:Notify({Title=t, Description=d, Time=s or 3}) end
+local function notify(t, d, s) pcall(function() Library:Notify({Title=t, Description=d, Time=s or 3}) end) end
 local function flatDist(a, b)
     local d = a - b
     return Vector3.new(d.X, 0, d.Z).Magnitude
 end
-
--- Harvest node position helper (Model -> pivot, PrimaryPart, or first BasePart)
 local function getNodePos(node)
     if not node then return nil end
     if node.PrimaryPart and node.PrimaryPart.Parent then
@@ -153,6 +157,102 @@ local function getNodePos(node)
     if ok and cf then return cf.Position end
     local part = node:FindFirstChildWhichIsA("BasePart", true)
     if part then return part.Position end
+    return nil
+end
+
+-- ============================================================
+-- UI WRAPPERS (defensivos — nunca crasham)
+-- ============================================================
+local UI = {}
+function UI.toggle(g, id, opts)
+    local ok, res = pcall(function() return g:AddToggle(id, opts) end)
+    if ok then return res end
+    print("[v7][UI] AddToggle '"..id.."' FALHOU:", res)
+    return nil
+end
+function UI.slider(g, id, opts)
+    local ok, res = pcall(function() return g:AddSlider(id, opts) end)
+    if ok then return res end
+    print("[v7][UI] AddSlider '"..id.."' FALHOU:", res)
+    return nil
+end
+function UI.button(g, id, cb)
+    local ok, res = pcall(function() return g:AddButton(id, cb) end)
+    if ok then return res end
+    print("[v7][UI] AddButton '"..id.."' FALHOU:", res)
+    return nil
+end
+function UI.dropdown(g, id, opts)
+    local ok, res = pcall(function() return g:AddDropdown(id, opts) end)
+    if ok then return res end
+    print("[v7][UI] AddDropdown '"..id.."' FALHOU:", res)
+    return nil
+end
+function UI.input(g, id, opts)
+    local ok, res = pcall(function() return g:AddInput(id, opts) end)
+    if ok then return res end
+    print("[v7][UI] AddInput '"..id.."' FALHOU:", res)
+    return nil
+end
+function UI.keyPicker(g, id, opts)
+    local ok, res = pcall(function() return g:AddKeyPicker(id, opts) end)
+    if ok then return res end
+    print("[v7][UI] AddKeyPicker '"..id.."' FALHOU:", res)
+    return nil
+end
+local function c2h(c)
+    return string.format("#%02X%02X%02X",
+        math.floor(c.R * 255 + 0.5),
+        math.floor(c.G * 255 + 0.5),
+        math.floor(c.B * 255 + 0.5))
+end
+local function h2c(h)
+    h = tostring(h or ""):gsub("#", ""):gsub("%s", "")
+    if #h ~= 6 then return nil end
+    local r = tonumber(h:sub(1,2), 16)
+    local g = tonumber(h:sub(3,4), 16)
+    local b = tonumber(h:sub(5,6), 16)
+    if r and g and b then return Color3.fromRGB(r, g, b) end
+    return nil
+end
+function UI.color(g, id, defaultColor, title, callback)
+    -- 1) ColorPicker com Transparency=0
+    local ok, res = pcall(function()
+        return g:AddColorPicker(id, {
+            Default = defaultColor, Title = title,
+            Transparency = 0, Callback = callback,
+        })
+    end)
+    if ok and res then return res end
+    -- 2) ColorPicker sem Transparency
+    ok, res = pcall(function()
+        return g:AddColorPicker(id, {
+            Default = defaultColor, Title = title,
+            Callback = callback,
+        })
+    end)
+    if ok and res then return res end
+    -- 3) Fallback: input hex
+    print("[v7][UI] ColorPicker '"..id.."' FALHOU, usando hex input")
+    pcall(function()
+        g:AddInput(id, {
+            Default = c2h(defaultColor),
+            Title = title .. " [hex]",
+            Placeholder = "#RRGGBB",
+            Callback = function(v)
+                local c = h2c(v)
+                if c then callback(c) end
+            end,
+        })
+    end)
+    return nil
+end
+function UI.groupbox(tab, name, side)
+    side = side or "Left"
+    local fn = side == "Right" and tab.AddRightGroupbox or tab.AddLeftGroupbox
+    local ok, res = pcall(function() return fn(tab, name) end)
+    if ok then return res end
+    print("[v7][UI] Groupbox '"..name.."' FALHOU:", res)
     return nil
 end
 
@@ -176,7 +276,7 @@ LocalPlayer.CharacterAdded:Connect(function(char)
 end)
 
 -- ============================================================
--- Anti-AFK (safe, controllable)
+-- Anti-AFK
 -- ============================================================
 local AntiAFKConn
 local function setupAntiAFK()
@@ -193,32 +293,55 @@ end
 setupAntiAFK()
 
 -- ============================================================
--- FARM — Auto Harvest via CollectionService tag
+-- FARM — Auto Harvest
 -- ============================================================
-local FarmBox = Tabs.Farm:AddLeftGroupbox("Auto Coleta")
+local FarmBox = UI.groupbox(Tabs.Farm, "Auto Coleta", "Left")
 
-FarmBox:AddToggle("AutoHarvestToggle", {
+UI.toggle(FarmBox, "AutoHarvestToggle", {
     Text = "Auto Harvest",
     Default = false,
-    Tooltip = "Usa CollectionService tag 'HarvestNode'. Evita conflito com Auto Melee ativo.",
+    Tooltip = "CollectionService tag 'HarvestNode'. Evita conflito com Auto Melee.",
     Callback = function(v) State.AutoHarvest = v end,
 })
-FarmBox:AddSlider("AutoHarvestRange", {
-    Text = "Raio de busca",
-    Default = 60, Min = 8, Max = 300, Rounding = 0, Suffix = " studs",
-    Callback = function(v) State.AutoHarvestRange = v end,
+UI.toggle(FarmBox, "AutoHarvestTeleport", {
+    Text = "Teleport até o nó (rápido)",
+    Default = false,
+    Tooltip = "Teleporta ao lado do nó antes de coletar. Muito mais rápido que walk.",
+    Callback = function(v) State.AutoHarvestTeleport = v end,
 })
-FarmBox:AddSlider("AutoHarvestReclick", {
-    Text = "Intervalo entre tentativas",
-    Default = 1.2, Min = 0.5, Max = 10, Rounding = 1, Suffix = "s",
-    Callback = function(v) State.AutoHarvestReclick = v end,
-})
-FarmBox:AddToggle("AutoHarvestWalk", {
+UI.toggle(FarmBox, "AutoHarvestWalk", {
     Text = "Andar até o nó se longe",
     Default = true,
     Callback = function(v) State.AutoHarvestWalk = v end,
 })
-FarmBox:AddButton("Debug: próximos 10 nós", function()
+UI.slider(FarmBox, "AutoHarvestRange", {
+    Text = "Raio de busca",
+    Default = 120, Min = 8, Max = 500, Rounding = 0, Suffix = " studs",
+    Callback = function(v) State.AutoHarvestRange = v end,
+})
+UI.slider(FarmBox, "HarvestSafeDist", {
+    Text = "Distância segura p/ coletar",
+    Default = 5, Min = 3, Max = 15, Rounding = 0, Suffix = " studs",
+    Tooltip = "Distância máxima pra atirar o remote. Server valida ~Reach+3 (~11).",
+    Callback = function(v) State.HarvestSafeDist = v end,
+})
+UI.slider(FarmBox, "AutoHarvestReclick", {
+    Text = "Intervalo entre tentativas",
+    Default = 1.2, Min = 0.5, Max = 10, Rounding = 1, Suffix = "s",
+    Callback = function(v) State.AutoHarvestReclick = v end,
+})
+UI.slider(FarmBox, "AutoHarvestTeleportH", {
+    Text = "Altura do teleport",
+    Default = 3, Min = 0, Max = 10, Rounding = 1, Suffix = " studs",
+    Callback = function(v) State.AutoHarvestTeleportH = v end,
+})
+UI.input(FarmBox, "HarvestFilter", {
+    Text = "Filtrar NodeType (substring, vazio=todos)",
+    Default = "",
+    Placeholder = "ex: Copper, Stone, Iron, Ebony, Tree, Bush, Fruit",
+    Callback = function(v) State.HarvestFilter = v end,
+})
+UI.button(FarmBox, "Debug: próximos 15 nós", function()
     local root = getRoot()
     if not root then notify("Farm", "Sem RootPart.", 3) return end
     local nodes = CollectionService:GetTagged("HarvestNode")
@@ -233,45 +356,41 @@ FarmBox:AddButton("Debug: próximos 10 nós", function()
         end
     end
     table.sort(list, function(a, b) return a.dist < b.dist end)
-    for i = 1, math.min(10, #list) do
+    for i = 1, math.min(15, #list) do
         local e = list[i]
-        local pp = e.node.PrimaryPart
-        local parts = 0
-        for _, d in ipairs(e.node:GetDescendants()) do
-            if d:IsA("BasePart") then parts = parts + 1 end
-        end
-        print(string.format("[%d] %s | %s | dist=%.1f | pos=(%.1f, %.1f, %.1f) | primPart=%s | parts=%d",
-            i, e.node.Name, e.node:GetAttribute("NodeType") or "?",
-            e.dist, e.pos.X, e.pos.Y, e.pos.Z,
-            pp and "yes" or "no", parts))
+        print(string.format("[%d] %s | %s | hp=%s/%s | dist=%.1f | pos=(%.1f, %.1f, %.1f)",
+            i, e.node.Name, tostring(e.node:GetAttribute("NodeType")),
+            tostring(e.node:GetAttribute("Health")), tostring(e.node:GetAttribute("MaxHealth")),
+            e.dist, e.pos.X, e.pos.Y, e.pos.Z))
     end
-    notify("Farm", #nodes .. " nós impressos (console).", 4)
+    notify("Farm", #nodes .. " nós (console).", 4)
 end)
 
--- Harvest node helpers
 local function findNearestHarvestNode(maxDist)
     local root = getRoot()
     if not root then return nil, math.huge end
     local best, bestDist = nil, maxDist or math.huge
+    local filter = State.HarvestFilter ~= "" and State.HarvestFilter:lower() or nil
     for _, obj in ipairs(CollectionService:GetTagged("HarvestNode")) do
         if obj.Parent then
             local hp = obj:GetAttribute("Health")
             if hp == nil or hp > 0 then
-                local pos = getNodePos(obj)
-                if pos then
-                    local d = flatDist(pos, root.Position)
-                    if d < bestDist then bestDist = d; best = obj end
+                local skip = false
+                if filter then
+                    local nt = tostring(obj:GetAttribute("NodeType") or obj.Name):lower()
+                    if not nt:find(filter) then skip = true end
+                end
+                if not skip then
+                    local pos = getNodePos(obj)
+                    if pos then
+                        local d = flatDist(pos, root.Position)
+                        if d < bestDist then bestDist = d; best = obj end
+                    end
                 end
             end
         end
     end
     return best, bestDist
-end
-
-local function getNodeRange(node)
-    local r = node:GetAttribute("Range")
-    if type(r) == "number" and r > 0 then return r end
-    return 10  -- default seguro (server: Kind.Interaction.Reach + 3, tipicamente ~8-11)
 end
 
 local function isGameHarvesting()
@@ -281,8 +400,9 @@ local function isGameHarvesting()
 end
 
 local lastInteractAt = 0
+local lastHarvestLog = 0
 task.spawn(function()
-    while task.wait(0.25) do
+    while task.wait(0.2) do
         if not State.AutoHarvest then continue end
         local root = getRoot(); local hum = getHum()
         if not root or not hum or hum.Health <= 0 then continue end
@@ -291,16 +411,25 @@ task.spawn(function()
         local node, dist = findNearestHarvestNode(State.AutoHarvestRange)
         if not node or not node.Parent then continue end
 
-        local safeDist = getNodeRange(node) + 2
+        local pos = getNodePos(node)
+        if not pos then continue end
+        local safeDist = State.HarvestSafeDist
+
         if dist <= safeDist then
             if os.clock() - lastInteractAt < State.AutoHarvestReclick then continue end
             lastInteractAt = os.clock()
-            pcall(function() InteractionRemote:FireServer(node) end)
-        elseif State.AutoHarvestWalk then
-            local pos = getNodePos(node)
-            if pos then
-                pcall(function() hum:MoveTo(pos) end)
+            local ok, err = pcall(function() InteractionRemote:FireServer(node) end)
+            if os.clock() - lastHarvestLog > 3 then
+                lastHarvestLog = os.clock()
+                print(string.format("[Harvest] Fire %s (%s) dist=%.1f ok=%s",
+                    node.Name, tostring(node:GetAttribute("NodeType")), dist, tostring(ok)))
+                if not ok then print("[Harvest] ERRO:", err) end
             end
+        elseif State.AutoHarvestTeleport then
+            local target = pos + Vector3.new(0, State.AutoHarvestTeleportH, 0)
+            pcall(function() root.CFrame = CFrame.new(target) end)
+        elseif State.AutoHarvestWalk then
+            pcall(function() hum:MoveTo(pos) end)
         end
     end
 end)
@@ -336,7 +465,7 @@ local function getNearbyPlayers(maxDist, teamCheck)
     if not root then return list end
     for _, p in ipairs(Players:GetPlayers()) do
         if p == LocalPlayer then continue end
-        if teamCheck and p.Team == LocalPlayer.Team then continue end
+        if teamCheck and LocalPlayer.Team ~= nil and p.Team == LocalPlayer.Team then continue end
         local char = p.Character
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
         if not hrp then continue end
@@ -346,6 +475,7 @@ local function getNearbyPlayers(maxDist, teamCheck)
         if d <= (maxDist or math.huge) then
             table.insert(list, {
                 model = char, instance = char, pos = hrp.Position, dist = d, player = p,
+                hrp = hrp,
             })
         end
     end
@@ -368,47 +498,47 @@ local function detectWeaponKind()
 end
 
 -- ============================================================
--- MELEE (mobs) — sem Teleport-Hit
+-- MELEE (mobs) — IDÊNTICO ao v6, NÃO MEXIDO
 -- ============================================================
-local MeleeBox = Tabs.Combat:AddLeftGroupbox("Auto Melee (mobs)")
+local MeleeBox = UI.groupbox(Tabs.Combat, "Auto Melee (mobs)", "Left")
 
-MeleeBox:AddDropdown("MeleeKind", {
+UI.dropdown(MeleeBox, "MeleeKind", {
     Text = "Kind do ataque",
     Values = { "Punch", "Sword", "Axe", "Spear", "Greatsword", "Dagger" },
     Default = "Punch",
     Callback = function(v) State.MeleeKind = v end,
 })
-MeleeBox:AddButton("Detectar Kind da arma", function()
+UI.button(MeleeBox, "Detectar Kind da arma", function()
     State.MeleeKind = detectWeaponKind()
     notify("Melee", "Kind: " .. State.MeleeKind, 3)
 end)
-MeleeBox:AddToggle("AutoMeleeToggle", {
+UI.toggle(MeleeBox, "AutoMeleeToggle", {
     Text = "Auto Melee",
     Default = false,
-    Tooltip = "Sem teleport: só anda até o mob (approach). Alcance validado pelo server ~6-8 studs.",
+    Tooltip = "Sem teleport: só anda até o mob. Alcance validado pelo server ~6-8 studs.",
     Callback = function(v) State.AutoMelee = v end,
 })
-MeleeBox:AddToggle("MeleeApproachToggle", {
+UI.toggle(MeleeBox, "MeleeApproachToggle", {
     Text = "Andar até o mob se longe",
     Default = true,
     Callback = function(v) State.MeleeApproach = v end,
 })
-MeleeBox:AddSlider("MeleeRange", {
+UI.slider(MeleeBox, "MeleeRange", {
     Text = "Raio de detecção",
     Default = 500, Min = 20, Max = 2000, Rounding = 0, Suffix = " studs",
     Callback = function(v) State.MeleeRange = v end,
 })
-MeleeBox:AddSlider("MeleeWeaponReach", {
+UI.slider(MeleeBox, "MeleeWeaponReach", {
     Text = "Alcance real da arma",
     Default = 8, Min = 4, Max = 30, Rounding = 0, Suffix = " studs",
     Callback = function(v) State.MeleeWeaponReach = v end,
 })
-MeleeBox:AddSlider("MeleeDelay", {
+UI.slider(MeleeBox, "MeleeDelay", {
     Text = "Delay Start->Hit",
     Default = 0.15, Min = 0.05, Max = 0.6, Rounding = 2, Suffix = "s",
     Callback = function(v) State.MeleeDelay = v end,
 })
-MeleeBox:AddSlider("MeleeInterval", {
+UI.slider(MeleeBox, "MeleeInterval", {
     Text = "Intervalo entre golpes",
     Default = 0.40, Min = 0.15, Max = 2, Rounding = 2, Suffix = "s",
     Callback = function(v) State.MeleeInterval = v end,
@@ -452,51 +582,64 @@ task.spawn(function()
 end)
 
 -- ============================================================
--- KILL AURA (players)
+-- KILL AURA (players) — com debug
 -- ============================================================
-local KillAuraBox = Tabs.Combat:AddLeftGroupbox("Kill Aura (players)")
+local KillAuraBox = UI.groupbox(Tabs.Combat, "Kill Aura (players)", "Left")
 
-KillAuraBox:AddToggle("KillAuraToggle", {
+UI.toggle(KillAuraBox, "KillAuraToggle", {
     Text = "Ativar Kill Aura",
     Default = false,
     Callback = function(v) State.KillAura = v end,
 })
-KillAuraBox:AddToggle("KillAuraTeamCheck", {
+UI.toggle(KillAuraBox, "KillAuraTeamCheck", {
     Text = "Ignorar time",
     Default = true,
     Callback = function(v) State.KillAuraTeamCheck = v end,
 })
-KillAuraBox:AddToggle("KillAuraTeleport", {
+UI.toggle(KillAuraBox, "KillAuraTeleport", {
     Text = "Teleport-Hit (players)",
     Default = false,
     Tooltip = "Teleporta ao player antes do Hit. MUITO detectável",
     Callback = function(v) State.KillAuraTeleport = v end,
 })
-KillAuraBox:AddSlider("KillAuraRange", {
+UI.slider(KillAuraBox, "KillAuraRange", {
     Text = "Raio de busca",
     Default = 500, Min = 20, Max = 2000, Rounding = 0, Suffix = " studs",
     Callback = function(v) State.KillAuraRange = v end,
 })
-KillAuraBox:AddSlider("KillAuraReach", {
+UI.slider(KillAuraBox, "KillAuraReach", {
     Text = "Alcance real",
     Default = 8, Min = 4, Max = 30, Rounding = 0, Suffix = " studs",
     Callback = function(v) State.KillAuraReach = v end,
 })
-KillAuraBox:AddSlider("KillAuraDelay", {
+UI.slider(KillAuraBox, "KillAuraDelay", {
     Text = "Delay Start->Hit",
     Default = 0.15, Min = 0.05, Max = 0.6, Rounding = 2, Suffix = "s",
     Callback = function(v) State.KillAuraDelay = v end,
 })
-KillAuraBox:AddSlider("KillAuraInterval", {
+UI.slider(KillAuraBox, "KillAuraInterval", {
     Text = "Intervalo",
     Default = 0.40, Min = 0.15, Max = 2, Rounding = 2, Suffix = "s",
     Callback = function(v) State.KillAuraInterval = v end,
 })
-KillAuraBox:AddSlider("KillAuraMaxTargets", {
+UI.slider(KillAuraBox, "KillAuraMaxTargets", {
     Text = "Máx. alvos/golpe",
     Default = 4, Min = 1, Max = 4, Rounding = 0,
     Callback = function(v) State.KillAuraMaxTargets = v end,
 })
+UI.button(KillAuraBox, "Debug: testar hit no player mais próximo", function()
+    local plist = getNearbyPlayers(2000, false)
+    if #plist == 0 then notify("KillAura", "Nenhum player.", 3) return end
+    local t = plist[1]
+    print(string.format("[KillAura Debug] target=%s dist=%.1f char=%s hrp=%s",
+        t.player.Name, t.dist, tostring(t.model), tostring(t.hrp)))
+    pcall(function()
+        MeleeStrikeRemote:FireServer("Start", State.MeleeKind, nil)
+        task.wait(0.15)
+        MeleeStrikeRemote:FireServer("Hit", { t.instance })
+    end)
+    notify("KillAura", "Hit enviado: " .. t.player.Name, 3)
+end)
 
 local lastKillAuraAt = 0
 task.spawn(function()
@@ -553,37 +696,40 @@ task.spawn(function()
 end)
 
 -- ============================================================
--- AIMBOT
+-- AIMBOT — keypicker em Groupbox + BindToRenderStep
 -- ============================================================
-local AimBox = Tabs.Combat:AddRightGroupbox("Aimbot")
-local AimbotToggle = AimBox:AddToggle("AimbotToggle", {
+local AimBox = UI.groupbox(Tabs.Combat, "Aimbot", "Right")
+UI.toggle(AimBox, "AimbotToggle", {
     Text = "Ativar Aimbot",
     Default = false,
     Callback = function(v) State.Aimbot = v end,
 })
-AimbotToggle:AddKeyPicker("AimbotKey", { Default = "MB2", Mode = "Hold", Text = "Tecla" })
-AimBox:AddSlider("AimbotFOV", {
+-- CORREÇÃO: keyPicker em Groupbox (não em Toggle)
+local AimbotKeyPicker = UI.keyPicker(AimBox, "AimbotKey", {
+    Default = "MB2", Mode = "Hold", Text = "Tecla",
+})
+UI.slider(AimBox, "AimbotFOV", {
     Text = "FOV",
     Default = 150, Min = 0, Max = 1000, Rounding = 0, Suffix = " px",
     Callback = function(v) State.AimbotFOV = v end,
 })
-AimBox:AddSlider("AimbotSmooth", {
+UI.slider(AimBox, "AimbotSmooth", {
     Text = "Suavidade",
     Default = 0.35, Min = 0.01, Max = 1, Rounding = 2,
     Callback = function(v) State.AimbotSmooth = v end,
 })
-AimBox:AddDropdown("AimbotPart", {
+UI.dropdown(AimBox, "AimbotPart", {
     Text = "Parte",
     Values = { "Head", "HumanoidRootPart", "UpperTorso" },
     Default = "Head",
     Callback = function(v) State.AimbotPart = v end,
 })
-AimBox:AddToggle("AimbotTeamCheck", {
+UI.toggle(AimBox, "AimbotTeamCheck", {
     Text = "Ignorar time",
     Default = true,
     Callback = function(v) State.AimbotTeamCheck = v end,
 })
-AimBox:AddToggle("AimbotWallCheck", {
+UI.toggle(AimBox, "AimbotWallCheck", {
     Text = "Wall check (Raycast)",
     Default = true,
     Callback = function(v) State.AimbotWallCheck = v end,
@@ -592,6 +738,13 @@ AimBox:AddToggle("AimbotWallCheck", {
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
 
+local function aimbotKeyDown()
+    if not AimbotKeyPicker then return true end  -- sem keypicker → sempre aim (só toggle)
+    local ok, state = pcall(function() return AimbotKeyPicker:GetState() end)
+    if not ok then return true end
+    return state
+end
+
 local function getClosestPlayer()
     local closest, shortest = nil, State.AimbotFOV
     local mouse = UserInputService:GetMouseLocation()
@@ -599,7 +752,7 @@ local function getClosestPlayer()
         if p == LocalPlayer then continue end
         local char = p.Character
         if not char then continue end
-        if State.AimbotTeamCheck and p.Team == LocalPlayer.Team then continue end
+        if State.AimbotTeamCheck and LocalPlayer.Team ~= nil and p.Team == LocalPlayer.Team then continue end
         local part = char:FindFirstChild(State.AimbotPart)
         if not part then continue end
         local pos, onScreen = Camera:WorldToViewportPoint(part.Position)
@@ -617,10 +770,9 @@ local function getClosestPlayer()
     return closest
 end
 
-RunService.RenderStepped:Connect(function()
+RunService:BindToRenderStep("FatedRealmsAimbot", Enum.RenderPriority.Camera.Value + 1, function()
     if not State.Aimbot then return end
-    local key = Library.Options.AimbotKey
-    if key and not key:GetState() then return end
+    if not aimbotKeyDown() then return end
     local target = getClosestPlayer()
     if not target then return end
     local part = target.Character and target.Character:FindFirstChild(State.AimbotPart)
@@ -775,21 +927,29 @@ task.spawn(function()
 
         if State.ESPNodes then
             local shown = 0
+            local filter = State.ESPNodesFilter ~= "" and State.ESPNodesFilter:lower() or nil
             for _, obj in ipairs(CollectionService:GetTagged("HarvestNode")) do
                 if shown >= State.ESPMaxNodes then break end
                 if obj.Parent then
-                    local pos = getNodePos(obj)
-                    if pos then
-                        local dist = (pos - myPos).Magnitude
-                        if dist <= State.ESPMaxDistance then
-                            local hp = obj:GetAttribute("Health")
-                            local maxHp = obj:GetAttribute("MaxHealth")
-                            local healthText = (hp and maxHp) and string.format("%d/%d", hp, maxHp) or hp
-                            local nodeName = obj:GetAttribute("NodeType") or obj.Name
-                            seen[obj] = true
-                            createOrUpdateESP(obj, State.ESPNodesColor, State.ESPNodesText,
-                                buildText(nodeName, dist, healthText))
-                            shown = shown + 1
+                    local skip = false
+                    if filter then
+                        local nt = tostring(obj:GetAttribute("NodeType") or obj.Name):lower()
+                        if not nt:find(filter) then skip = true end
+                    end
+                    if not skip then
+                        local pos = getNodePos(obj)
+                        if pos then
+                            local dist = (pos - myPos).Magnitude
+                            if dist <= State.ESPMaxDistance then
+                                local hp = obj:GetAttribute("Health")
+                                local maxHp = obj:GetAttribute("MaxHealth")
+                                local healthText = (hp and maxHp) and string.format("%d/%d", hp, maxHp) or hp
+                                local nodeName = obj:GetAttribute("NodeType") or obj.Name
+                                seen[obj] = true
+                                createOrUpdateESP(obj, State.ESPNodesColor, State.ESPNodesText,
+                                    buildText(nodeName, dist, healthText))
+                                shown = shown + 1
+                            end
                         end
                     end
                 end
@@ -821,65 +981,61 @@ task.spawn(function()
     end
 end)
 
--- ESP UI (ALL ColorPickers com Transparency = 0)
-local ESPGroup = Tabs.ESP:AddLeftGroupbox("Jogadores")
-ESPGroup:AddToggle("ESPPlayers", {
+-- ESP UI (todos com UI.color → fallback hex se ColorPicker crashar)
+local ESPGroup = UI.groupbox(Tabs.ESP, "Jogadores", "Left")
+UI.toggle(ESPGroup, "ESPPlayers", {
     Text = "ESP Jogadores", Default = false,
     Callback = function(v) State.ESPPlayers = v end,
 })
-ESPGroup:AddColorPicker("ESPPCol", {
-    Default = State.ESPPlayersColor, Title = "Cor",
-    Transparency = 0,
-    Callback = function(v) State.ESPPlayersColor = v end,
-})
-ESPGroup:AddColorPicker("ESPPTxt", {
-    Default = State.ESPPlayersText, Title = "Cor do Texto",
-    Transparency = 0,
-    Callback = function(v) State.ESPPlayersText = v end,
-})
+UI.color(ESPGroup, "ESPPCol", State.ESPPlayersColor, "Cor",
+    function(v) State.ESPPlayersColor = v end)
+UI.color(ESPGroup, "ESPPTxt", State.ESPPlayersText, "Cor do Texto",
+    function(v) State.ESPPlayersText = v end)
 
-local ESPMobGroup = Tabs.ESP:AddLeftGroupbox("Mobs")
-ESPMobGroup:AddToggle("ESPMobs", {
+local ESPMobGroup = UI.groupbox(Tabs.ESP, "Mobs", "Left")
+UI.toggle(ESPMobGroup, "ESPMobs", {
     Text = "ESP Mobs", Default = false,
     Callback = function(v) State.ESPMobs = v end,
 })
-ESPMobGroup:AddColorPicker("ESPMCol", {
-    Default = State.ESPMobsColor, Title = "Cor",
-    Transparency = 0,
-    Callback = function(v) State.ESPMobsColor = v end,
-})
-ESPMobGroup:AddColorPicker("ESPMTxt", {
-    Default = State.ESPMobsText, Title = "Cor do Texto",
-    Transparency = 0,
-    Callback = function(v) State.ESPMobsText = v end,
-})
+UI.color(ESPMobGroup, "ESPMCol", State.ESPMobsColor, "Cor",
+    function(v) State.ESPMobsColor = v end)
+UI.color(ESPMobGroup, "ESPMTxt", State.ESPMobsText, "Cor do Texto",
+    function(v) State.ESPMobsText = v end)
+UI.button(ESPMobGroup, "Debug: contar mobs", function()
+    if not okMob or not MobClient then notify("ESP", "MobClient indisponível.", 3) return end
+    local ok, all = pcall(MobClient.GetAll)
+    if not ok or type(all) ~= "table" then notify("ESP", "GetAll falhou.", 3) return end
+    local count = 0
+    for k in pairs(all) do count = count + 1 end
+    print("[ESP Mobs Debug] Total:", count)
+    notify("ESP", count .. " mobs.", 3)
+end)
 
-local ESPNodeGroup = Tabs.ESP:AddRightGroupbox("Nós de Coleta (tag HarvestNode)")
-ESPNodeGroup:AddToggle("ESPNodes", {
+local ESPNodeGroup = UI.groupbox(Tabs.ESP, "Nós de Coleta", "Right")
+UI.toggle(ESPNodeGroup, "ESPNodes", {
     Text = "ESP Nós (Deposits)", Default = false,
     Callback = function(v) State.ESPNodes = v end,
 })
-ESPNodeGroup:AddColorPicker("ESPNCol", {
-    Default = State.ESPNodesColor, Title = "Cor",
-    Transparency = 0,
-    Callback = function(v) State.ESPNodesColor = v end,
+UI.color(ESPNodeGroup, "ESPNCol", State.ESPNodesColor, "Cor",
+    function(v) State.ESPNodesColor = v end)
+UI.color(ESPNodeGroup, "ESPNTxt", State.ESPNodesText, "Cor do Texto",
+    function(v) State.ESPNodesText = v end)
+UI.input(ESPNodeGroup, "ESPNodesFilter", {
+    Text = "Filtrar NodeType (vazio=todos)",
+    Default = "", Placeholder = "ex: Copper, Stone, Iron",
+    Callback = function(v) State.ESPNodesFilter = v end,
 })
-ESPNodeGroup:AddColorPicker("ESPNTxt", {
-    Default = State.ESPNodesText, Title = "Cor do Texto",
-    Transparency = 0,
-    Callback = function(v) State.ESPNodesText = v end,
-})
-ESPNodeGroup:AddSlider("ESPMaxNodes", {
-    Text = "Máximo de nós visíveis", Default = 100, Min = 10, Max = 200, Rounding = 0,
+UI.slider(ESPNodeGroup, "ESPMaxNodes", {
+    Text = "Máximo de nós visíveis", Default = 150, Min = 10, Max = 400, Rounding = 0,
     Callback = function(v) State.ESPMaxNodes = v end,
 })
 
-local ESPCustomGroup = Tabs.ESP:AddRightGroupbox("Custom (nome)")
-ESPCustomGroup:AddToggle("ESPCustom", {
+local ESPCustomGroup = UI.groupbox(Tabs.ESP, "Custom (nome)", "Right")
+UI.toggle(ESPCustomGroup, "ESPCustom", {
     Text = "ESP Custom (por nome)", Default = false,
     Callback = function(v) State.ESPCustom = v end,
 })
-ESPCustomGroup:AddInput("ESPCustomNames", {
+UI.input(ESPCustomGroup, "ESPCustomNames", {
     Text = "Nomes (separados por vírgula)",
     Default = "",
     Placeholder = "ex: Ore, Copper, Chest, Iron",
@@ -892,48 +1048,29 @@ ESPCustomGroup:AddInput("ESPCustomNames", {
         State.ESPCustomNames = list
     end,
 })
-ESPCustomGroup:AddColorPicker("ESPCCol", {
-    Default = State.ESPCustomColor, Title = "Cor",
-    Transparency = 0,
-    Callback = function(v) State.ESPCustomColor = v end,
-})
-ESPCustomGroup:AddColorPicker("ESPCTxt", {
-    Default = State.ESPCustomText, Title = "Cor do Texto",
-    Transparency = 0,
-    Callback = function(v) State.ESPCustomText = v end,
-})
+UI.color(ESPCustomGroup, "ESPCCol", State.ESPCustomColor, "Cor",
+    function(v) State.ESPCustomColor = v end)
+UI.color(ESPCustomGroup, "ESPCTxt", State.ESPCustomText, "Cor do Texto",
+    function(v) State.ESPCustomText = v end)
 
-local ESPConfigGroup = Tabs.ESP:AddLeftGroupbox("Config Global")
-ESPConfigGroup:AddSlider("ESPMaxDist", {
-    Text = "Distância máx.", Default = 500, Min = 50, Max = 5000, Rounding = 0, Suffix = " studs",
+local ESPConfigGroup = UI.groupbox(Tabs.ESP, "Config Global", "Left")
+UI.slider(ESPConfigGroup, "ESPMaxDist", {
+    Text = "Distância máx.", Default = 2000, Min = 50, Max = 20000, Rounding = 0, Suffix = " studs",
     Callback = function(v) State.ESPMaxDistance = v end,
 })
-ESPConfigGroup:AddToggle("ESPSName", {
+UI.toggle(ESPConfigGroup, "ESPSName", {
     Text = "Mostrar nome", Default = true,
     Callback = function(v) State.ESPShowName = v end,
 })
-ESPConfigGroup:AddToggle("ESPSDist", {
+UI.toggle(ESPConfigGroup, "ESPSDist", {
     Text = "Mostrar distância", Default = true,
     Callback = function(v) State.ESPShowDistance = v end,
 })
-ESPConfigGroup:AddToggle("ESPSHealth", {
+UI.toggle(ESPConfigGroup, "ESPSHealth", {
     Text = "Mostrar vida", Default = true,
     Callback = function(v) State.ESPShowHealth = v end,
 })
-ESPConfigGroup:AddButton("Listar HarvestNodes (console)", function()
-    local nodes = CollectionService:GetTagged("HarvestNode")
-    print("===== HARVEST NODES (" .. #nodes .. ") =====")
-    local byType = {}
-    for _, obj in ipairs(nodes) do
-        local t = obj:GetAttribute("NodeType") or "?"
-        byType[t] = (byType[t] or 0) + 1
-    end
-    for t, c in pairs(byType) do
-        print(string.format("  %-25s x%d", t, c))
-    end
-    notify("ESP", #nodes .. " nodes totais impressos.", 4)
-end)
-ESPConfigGroup:AddButton("Limpar todos os ESP", function()
+UI.button(ESPConfigGroup, "Limpar todos os ESP", function()
     for target, _ in pairs(ESPEntries) do removeESP(target) end
     notify("ESP", "Limpo.", 2)
 end)
@@ -941,8 +1078,8 @@ end)
 -- ============================================================
 -- SKILLS
 -- ============================================================
-local SkillBox = Tabs.Skill:AddLeftGroupbox("Skill Tree")
-SkillBox:AddButton("Listar nodes (console)", function()
+local SkillBox = UI.groupbox(Tabs.Skill, "Skill Tree", "Left")
+UI.button(SkillBox, "Listar nodes (console)", function()
     if not okSkill or not SkillService then
         notify("Skills", "SkillService indisponível.", 3) return
     end
@@ -964,11 +1101,11 @@ SkillBox:AddButton("Listar nodes (console)", function()
     notify("Skills", count .. " nodes (console).", 4)
 end)
 
-SkillBox:AddToggle("AutoSkillBuyToggle", {
+UI.toggle(SkillBox, "AutoSkillBuyToggle", {
     Text = "Auto Comprar Skills (opcional)", Default = false,
     Callback = function(v) State.AutoSkillBuy = v end,
 })
-SkillBox:AddSlider("SkillBuyDelay", {
+UI.slider(SkillBox, "SkillBuyDelay", {
     Text = "Delay entre compras",
     Default = 0.15, Min = 0.10, Max = 1.0, Rounding = 2, Suffix = "s",
     Callback = function(v) State.SkillBuyDelay = v end,
@@ -1011,8 +1148,8 @@ end)
 -- ============================================================
 -- PLAYER
 -- ============================================================
-local PlayerBox = Tabs.Player:AddLeftGroupbox("Movimento")
-PlayerBox:AddSlider("WalkSpeed", {
+local PlayerBox = UI.groupbox(Tabs.Player, "Movimento", "Left")
+UI.slider(PlayerBox, "WalkSpeed", {
     Text = "WalkSpeed (override)", Default = 16, Min = 16, Max = 300, Rounding = 0,
     Callback = function(v)
         State.WalkSpeed = v
@@ -1020,32 +1157,36 @@ PlayerBox:AddSlider("WalkSpeed", {
         if hum and v > 16 then hum.WalkSpeed = v end
     end,
 })
-PlayerBox:AddButton("Resetar WalkSpeed (16)", function()
+UI.button(PlayerBox, "Resetar WalkSpeed (16)", function()
     State.WalkSpeed = 16
     local hum = getHum()
     if hum then hum.WalkSpeed = 16 end
     notify("Player", "WalkSpeed resetado.", 2)
 end)
+UI.button(PlayerBox, "Debug: mostrar WalkSpeed atual", function()
+    local hum = getHum()
+    notify("Player", "Atual: " .. tostring(hum and hum.WalkSpeed or "?"), 3)
+end)
 
 -- ============================================================
 -- UTIL
 -- ============================================================
-local UtilBox = Tabs.Util:AddLeftGroupbox("Ações")
-UtilBox:AddButton("Limpar Waypoint", function()
+local UtilBox = UI.groupbox(Tabs.Util, "Ações", "Left")
+UI.button(UtilBox, "Limpar Waypoint", function()
     pcall(function() WaypointRemote:FireServer(nil) end)
     notify("Waypoint", "Limpo.", 2)
 end)
-UtilBox:AddButton("Despawn do slot", function()
+UI.button(UtilBox, "Despawn do slot", function()
     pcall(function() DespawnSlotRemote:InvokeServer() end)
     notify("Despawn", "Enviado.", 2)
 end)
-UtilBox:AddButton("Respawn", function()
+UI.button(UtilBox, "Respawn", function()
     local ok, res = pcall(function() return RespawnRemote:InvokeServer(1) end)
     notify("Respawn", "Enviado: " .. tostring(res), 2)
 end)
 
-local AntiAFKBox = Tabs.Util:AddLeftGroupbox("Anti-AFK")
-AntiAFKBox:AddToggle("AntiAFKToggle", {
+local AntiAFKBox = UI.groupbox(Tabs.Util, "Anti-AFK", "Left")
+UI.toggle(AntiAFKBox, "AntiAFKToggle", {
     Text = "Anti-AFK automático",
     Default = true,
     Tooltip = "Usa VirtualUser (safe). Nunca usamos AFKEvent (kicka pro menu).",
@@ -1055,31 +1196,32 @@ AntiAFKBox:AddToggle("AntiAFKToggle", {
         notify("Anti-AFK", v and "Ativado." or "Desativado.", 2)
     end,
 })
-AntiAFKBox:AddButton("Info: como funciona", function()
+UI.button(AntiAFKBox, "Info: como funciona", function()
     notify("Anti-AFK",
         "Hook LocalPlayer.Idled -> VirtualUser:ClickButton2. Seguro, não kicka.",
         5)
 end)
 
 -- ============================================================
--- UI
+-- UI TAB (Theme + Save)
 -- ============================================================
-ThemeManager:ApplyToTab(Tabs.UI)
-SaveManager:BuildConfigSection(Tabs.UI)
-SaveManager:LoadAutoloadConfig()
+pcall(function() ThemeManager:ApplyToTab(Tabs.UI) end)
+pcall(function() SaveManager:BuildConfigSection(Tabs.UI) end)
+pcall(function() SaveManager:LoadAutoloadConfig() end)
 
 -- ============================================================
--- DEBUG
+-- DIAGNÓSTICO
 -- ============================================================
 task.spawn(function()
     task.wait(2)
-    print("===== FATED REALMS HELPER v6 =====")
+    print("===== FATED REALMS HELPER v7 =====")
     print("HarvestClient:", okHarvest and HarvestClient ~= nil)
     print("MobClient:", okMob and MobClient ~= nil)
     print("SkillService:", okSkill and SkillService ~= nil)
-    local nodes = CollectionService:GetTagged("HarvestNode")
-    print("HarvestNodes no Workspace:", #nodes)
+    print("HarvestNodes no Workspace:", #CollectionService:GetTagged("HarvestNode"))
+    print("AimbotKeyPicker:", AimbotKeyPicker ~= nil)
+    print("ESPEntries:", (function() local c=0 for _ in pairs(ESPEntries) do c=c+1 end return c end)())
 end)
 
-notify("Fated Realms v6",
-    "RightCtrl abre/fecha. Auto Harvest via tag. Auto Melee sem Teleport-Hit.", 6)
+notify("Fated Realms v7",
+    "RightCtrl abre/fecha. Auto Harvest + Teleport. Aimbot + Kill Aura. ESP 2000+ studs.", 7)
