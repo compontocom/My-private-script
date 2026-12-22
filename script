@@ -1,291 +1,596 @@
 -- ============================================================
--- 1. CARREGAMENTO DAS BIBLIOTECAS
+-- Fated Realms Helper v3
+-- Baseado nos dumps: HarvestClient, MeleeStrike, SkillService, StaminaService
 -- ============================================================
 local repo = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/"
 local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
 local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))()
 local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
 
--- Configuração dos gerenciadores
 ThemeManager:SetLibrary(Library)
 SaveManager:SetLibrary(Library)
 SaveManager:IgnoreThemeSettings()
-SaveManager:SetIgnoreIndexes({ "MenuKeybind" })
-ThemeManager:SetFolder("MeuScriptHub")
-SaveManager:SetFolder("MeuScriptHub/Game")
+ThemeManager:SetFolder("FatedRealmsV3")
+SaveManager:SetFolder("FatedRealmsV3/Game")
 
 -- ============================================================
--- 2. CRIAÇÃO DA JANELA PRINCIPAL
+-- REFS
+-- ============================================================
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera = Workspace.CurrentCamera
+
+local Sonar = require(ReplicatedStorage:WaitForChild("Sonar"))
+
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local HarvestRemote       = Remotes:WaitForChild("HarvestRemote")
+local MeleeStrikeRemote   = Remotes:WaitForChild("MeleeStrikeRemote")
+local InteractionRemote   = Remotes:WaitForChild("InteractionRemote")
+local SkillTreeRemote     = Remotes:WaitForChild("SkillTreeRemote")
+local SetSprintingRemote  = Remotes:WaitForChild("SetSprintingRemote")
+local WaypointRemote      = Remotes:WaitForChild("WaypointRemote")
+local DespawnSlotRemote   = Remotes:WaitForChild("DespawnSlotRemote")
+local RespawnRemote       = Remotes:WaitForChild("RespawnRemote")
+local AFKEvent            = ReplicatedStorage:WaitForChild("AFKEvent")
+
+-- Serviços client-side (Sonar)
+local okHarvest, HarvestClient = pcall(Sonar, "HarvestClient")
+local okMob, MobClient         = pcall(Sonar, "MobClient")
+local okSkill, SkillService    = pcall(Sonar, "SkillService")
+local okStam, StaminaService   = pcall(Sonar, "StaminaService")
+local okWrap, PlayerWrapper    = pcall(Sonar, "PlayerWrapper")
+local okConst, Constants       = pcall(Sonar, "Constants")
+
+local clientWrapper = nil
+if okWrap and PlayerWrapper then
+    pcall(function() clientWrapper = PlayerWrapper.GetClient() end)
+end
+
+-- ============================================================
+-- STATE
+-- ============================================================
+local State = {
+    AutoHarvest      = false,
+    AutoHarvestRange = 40,
+    AutoHarvestWalk  = true,
+    AutoHarvestReclick = 1.5,
+    -- Melee
+    AutoMelee        = false,
+    MeleeKind        = "Punch",
+    MeleeRange       = 10,
+    MeleeDelay       = 0.20,
+    MeleeInterval    = 0.60,
+    -- Skill
+    AutoSkillBuy     = false,
+    SkillBuyDelay    = 0.15,
+    -- Combat
+    Aimbot           = false,
+    AimbotFOV        = 150,
+    AimbotSmooth     = 0.35,
+    AimbotPart       = "Head",
+    AimbotTeamCheck  = true,
+    AimbotWallCheck  = true,
+    -- Player
+    WalkSpeed        = 16,
+    ForceSprint      = false,
+}
+
+-- ============================================================
+-- WINDOW / TABS
 -- ============================================================
 local Window = Library:CreateWindow({
-    Title = "Meu Script Avançado",
-    Footer = "v2.0",
-    ToggleKeybind = Enum.KeyCode.RightControl, -- Tecla para abrir/fechar
+    Title  = "Fated Realms Helper v3",
+    Footer = "dumps completos",
+    ToggleKeybind = Enum.KeyCode.RightControl,
     Center = true,
     AutoShow = true,
     Resizable = true,
 })
 
--- Criação das abas
 local Tabs = {
-    Main = Window:AddTab("Principal", "home"),
-    Aimbot = Window:AddTab("Aimbot", "crosshair"),
-    UISettings = Window:AddTab("UI Settings", "settings"),
+    Farm   = Window:AddTab("Auto Farm",   "seedling"),
+    Combat = Window:AddTab("Combate",     "crosshair"),
+    Skill  = Window:AddTab("Skills",      "sparkles"),
+    Player = Window:AddTab("Jogador",     "user"),
+    Util   = Window:AddTab("Utilidades",  "wrench"),
+    UI     = Window:AddTab("UI Settings", "settings"),
 }
 
 -- ============================================================
--- 3. ABA PRINCIPAL: CONTROLE DE VELOCIDADE (já existente)
+-- HELPERS
 -- ============================================================
-local SpeedGroup = Tabs.Main:AddGroupbox({
-    Side = "Left",
-    Name = "Velocidade",
-    IconName = "speed",
-})
-
-local currentSpeed = 16
-
-local function applySpeed(value)
-    local player = game.Players.LocalPlayer
-    local character = player.Character or player.CharacterAdded:Wait()
-    local humanoid = character:WaitForChild("Humanoid", 5)
-    if humanoid then
-        humanoid.WalkSpeed = value
-        currentSpeed = value
-    end
+local function getChar() return LocalPlayer.Character end
+local function getRoot()
+    local c = getChar()
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+local function getHum()
+    local c = getChar()
+    return c and c:FindFirstChildOfClass("Humanoid")
+end
+local function notify(title, desc, t)
+    Library:Notify({ Title = title, Description = desc, Time = t or 3 })
+end
+local function flatDist(a, b)
+    local d = a - b
+    return Vector3.new(d.X, 0, d.Z).Magnitude
 end
 
-SpeedGroup:AddSlider("WalkSpeedSlider", {
-    Text = "Velocidade de Caminhada",
-    Default = 16,
-    Min = 0,
-    Max = 500,
-    Rounding = 0,
-    Suffix = " studs/s",
-    Callback = function(value)
-        applySpeed(value)
-    end,
-})
-
--- Reaplica a velocidade quando o personagem renascer
-game.Players.LocalPlayer.CharacterAdded:Connect(function()
-    task.wait(1)
-    applySpeed(currentSpeed)
-end)
-
-applySpeed(currentSpeed) -- Aplica ao carregar
-
 -- ============================================================
--- 4. ABA AIMBOT: CONFIGURAÇÕES E LÓGICA
+-- ABA FARM: AUTO HARVEST
 -- ============================================================
-local AimbotGroup = Tabs.Aimbot:AddGroupbox({
-    Side = "Left",
-    Name = "Aimbot",
-    IconName = "crosshair",
-})
+local FarmBox = Tabs.Farm:AddLeftGroupbox("Auto Coleta")
 
--- Variáveis de configuração do aimbot
-local aimbotEnabled = false
-local aimbotFOV = 100
-local aimbotSmoothness = 0.5
-local aimbotTargetPart = "Head"
-local aimbotTeamCheck = true
-local aimbotWallCheck = true
-
--- Toggle principal do Aimbot
-local AimbotToggle = AimbotGroup:AddToggle("AimbotEnabled", {
-    Text = "Enable Aimbot",
+FarmBox:AddToggle("AutoHarvestToggle", {
+    Text = "Auto Harvest",
     Default = false,
-    Callback = function(value)
-        aimbotEnabled = value
-    end,
+    Tooltip = "Fira InteractionRemote no nó mais próximo; o jogo faz o swing sozinho",
+    Callback = function(v) State.AutoHarvest = v end,
 })
-
--- Keybind vinculado ao toggle (padrão: botão direito do mouse)
-AimbotToggle:AddKeyPicker("AimbotKey", {
-    Default = "MB2", -- MB1=Esquerdo, MB2=Direito, MB3=Scroll
-    Mode = "Hold",   -- "Hold", "Toggle", "Press", "Always"
-    Text = "Aimbot Key",
-    SyncToggleState = false,
+FarmBox:AddSlider("AutoHarvestRange", {
+    Text = "Raio de busca",
+    Default = 40, Min = 8, Max = 120, Rounding = 0, Suffix = " studs",
+    Callback = function(v) State.AutoHarvestRange = v end,
 })
-
--- Slider de FOV (campo de visão)
-AimbotGroup:AddSlider("AimbotFOV", {
-    Text = "FOV (Campo de Visão)",
-    Default = 100,
-    Min = 0,
-    Max = 1000,
-    Rounding = 0,
-    Suffix = " px",
-    Callback = function(value)
-        aimbotFOV = value
-    end,
+FarmBox:AddSlider("AutoHarvestReclick", {
+    Text = "Intervalo entre tentativas",
+    Default = 1.5, Min = 0.5, Max = 10, Rounding = 1, Suffix = "s",
+    Callback = function(v) State.AutoHarvestReclick = v end,
 })
-
--- Slider de suavidade da mira
-AimbotGroup:AddSlider("AimbotSmoothness", {
-    Text = "Smoothness",
-    Default = 0.5,
-    Min = 0.01,
-    Max = 1,
-    Rounding = 2,
-    Tooltip = "Valores menores = mira mais rápida; maiores = mais suave",
-    Callback = function(value)
-        aimbotSmoothness = value
-    end,
-})
-
--- Dropdown para escolher a parte do corpo alvo
-AimbotGroup:AddDropdown("AimbotTargetPart", {
-    Text = "Target Part",
-    Values = { "Head", "HumanoidRootPart", "UpperTorso", "LowerTorso" },
-    Default = "Head",
-    Callback = function(value)
-        aimbotTargetPart = value
-    end,
-})
-
--- Toggle para verificação de equipe
-AimbotGroup:AddToggle("AimbotTeamCheck", {
-    Text = "Team Check (Ignorar aliados)",
+FarmBox:AddToggle("AutoHarvestWalk", {
+    Text = "Andar até o nó se longe",
     Default = true,
-    Callback = function(value)
-        aimbotTeamCheck = value
-    end,
+    Callback = function(v) State.AutoHarvestWalk = v end,
 })
 
--- Toggle para verificação de parede (line of sight)
-AimbotGroup:AddToggle("AimbotWallCheck", {
-    Text = "Wall Check (Ignorar atrás de paredes)",
-    Default = true,
-    Callback = function(value)
-        aimbotWallCheck = value
-    end,
-})
-
--- Botão para resetar as configurações do aimbot
-AimbotGroup:AddButton("Reset Aimbot Settings", function()
-    -- Restaura os valores padrão
-    Library.Options.AimbotFOV:SetValue(100)
-    Library.Options.AimbotSmoothness:SetValue(0.5)
-    Library.Options.AimbotTargetPart:SetValue("Head")
-    Library.Options.AimbotTeamCheck:SetValue(true)
-    Library.Options.AimbotWallCheck:SetValue(true)
-    Library:Notify({
-        Title = "Aimbot",
-        Description = "Configurações resetadas para o padrão.",
-        Time = 3,
-    })
-end)
-
--- Lógica do Aimbot
-local Players = game:GetService("Players")
-local UserInputService = game:GetService("UserInputService")
-local RunService = game:GetService("RunService")
-local LocalPlayer = Players.LocalPlayer
-local Camera = workspace.CurrentCamera
-
--- Função que encontra o jogador mais próximo dentro do FOV
-local function getClosestPlayer()
-    local closest = nil
-    local shortestDist = aimbotFOV
-    local mousePos = UserInputService:GetMouseLocation()
-
-    for _, player in ipairs(Players:GetPlayers()) do
-        if player == LocalPlayer then continue end
-        if not player.Character then continue end
-        if aimbotTeamCheck and player.Team == LocalPlayer.Team then continue end
-
-        local part = player.Character:FindFirstChild(aimbotTargetPart)
-        if not part then continue end
-
-        local screenPos, onScreen = Camera:WorldToViewportPoint(part.Position)
-        if not onScreen then continue end
-
-        local dist = (Vector2.new(screenPos.X, screenPos.Y) - mousePos).Magnitude
-        if dist > shortestDist then continue end
-
-        -- Verificação de parede (raycast)
-        if aimbotWallCheck then
-            local ray = Ray.new(Camera.CFrame.Position, part.Position - Camera.CFrame.Position)
-            local hit = workspace:FindPartOnRay(ray, LocalPlayer.Character)
-            if hit and not hit:IsDescendantOf(player.Character) then
-                continue
+local function findNearestHarvestNode(maxDist)
+    local root = getRoot()
+    if not root then return nil, math.huge end
+    local best, bestDist = nil, maxDist or math.huge
+    for _, obj in ipairs(Workspace:GetDescendants()) do
+        if obj:IsA("Model") then
+            local prompt = obj:FindFirstChildWhichIsA("ProximityPrompt", true)
+            if prompt and prompt.Enabled then
+                local flat = flatDist(obj:GetPivot().Position, root.Position)
+                if flat < bestDist then
+                    bestDist = flat
+                    best = obj
+                end
             end
         end
-
-        shortestDist = dist
-        closest = player
     end
+    return best, bestDist
+end
 
+local function getNodeRange(node)
+    local r = node:GetAttribute("Range")
+    if type(r) == "number" and r > 0 then return r end
+    return 8
+end
+
+local function isGameHarvesting()
+    if not okHarvest or not HarvestClient then return false end
+    local ok, v = pcall(function() return HarvestClient.IsHarvesting() end)
+    return ok and v == true
+end
+
+local lastInteractAt = 0
+task.spawn(function()
+    while task.wait(0.3) do
+        if not State.AutoHarvest then continue end
+        local root = getRoot()
+        local hum = getHum()
+        if not root or not hum or hum.Health <= 0 then continue end
+        if isGameHarvesting() then continue end
+        if os.clock() - lastInteractAt < State.AutoHarvestReclick then continue end
+
+        local node, dist = findNearestHarvestNode(State.AutoHarvestRange)
+        if not node or not node.Parent then continue end
+
+        local safeDist = getNodeRange(node) + 2  -- servidor valida Range+3
+        if dist <= safeDist then
+            lastInteractAt = os.clock()
+            pcall(function() InteractionRemote:FireServer(node) end)
+        elseif State.AutoHarvestWalk then
+            local prompt = node:FindFirstChildWhichIsA("ProximityPrompt", true)
+            local targetPos = prompt and prompt.Parent.Position or node:GetPivot().Position
+            pcall(function() hum:MoveTo(targetPos) end)
+        end
+    end
+end)
+
+-- ============================================================
+-- ABA COMBATE: AUTO MELEE + AIMBOT
+-- ============================================================
+local function getNearbyMobs(maxDist)
+    local list = {}
+    if not okMob or not MobClient then return list end
+    local root = getRoot()
+    if not root then return list end
+    local ok, all = pcall(MobClient.GetAll)
+    if not ok or type(all) ~= "table" then return list end
+
+    for _, data in pairs(all) do
+        local model = data.Model
+        local inst = data.Instance  -- é isso que vai pro Hit
+        if model and model.Parent and inst then
+            local pos = model:GetPivot().Position
+            local d = flatDist(pos, root.Position)
+            if d <= (maxDist or math.huge) then
+                table.insert(list, { model = model, instance = inst, pos = pos, dist = d })
+            end
+        end
+    end
+    table.sort(list, function(a, b) return a.dist < b.dist end)
+    return list
+end
+
+local function detectWeaponKind()
+    local c = getChar()
+    if not c then return "Punch" end
+    local tool = c:FindFirstChildOfClass("Tool")
+    if not tool then return "Punch" end
+    local n = tool.Name:lower()
+    if n:find("sword") then return "Sword" end
+    if n:find("axe")   then return "Axe"   end
+    if n:find("spear") then return "Spear" end
+    if n:find("great") then return "Greatsword" end
+    if n:find("dagger")then return "Dagger"end
+    return "Punch"
+end
+
+local MeleeBox = Tabs.Combat:AddLeftGroupbox("Auto Melee")
+
+MeleeBox:AddDropdown("MeleeKind", {
+    Text = "Kind do ataque",
+    Values = { "Punch", "Sword", "Axe", "Spear", "Greatsword", "Dagger" },
+    Default = "Punch",
+    Callback = function(v) State.MeleeKind = v end,
+})
+MeleeBox:AddButton("Detectar Kind da arma equipada", function()
+    State.MeleeKind = detectWeaponKind()
+    notify("Melee", "Kind detectado: " .. State.MeleeKind, 3)
+end)
+MeleeBox:AddToggle("AutoMeleeToggle", {
+    Text = "Auto Melee (mobs próximos)",
+    Default = false,
+    Callback = function(v) State.AutoMelee = v end,
+})
+MeleeBox:AddSlider("MeleeRange", {
+    Text = "Alcance de busca",
+    Default = 10, Min = 4, Max = 30, Rounding = 0, Suffix = " studs",
+    Callback = function(v) State.MeleeRange = v end,
+})
+MeleeBox:AddSlider("MeleeDelay", {
+    Text = "Delay Start->Hit",
+    Default = 0.20, Min = 0.05, Max = 0.6, Rounding = 2, Suffix = "s",
+    Callback = function(v) State.MeleeDelay = v end,
+})
+MeleeBox:AddSlider("MeleeInterval", {
+    Text = "Intervalo entre golpes",
+    Default = 0.60, Min = 0.2, Max = 2, Rounding = 2, Suffix = "s",
+    Callback = function(v) State.MeleeInterval = v end,
+})
+MeleeBox:AddButton("Golpe manual (mob mais próximo)", function()
+    local mobs = getNearbyMobs(State.MeleeRange)
+    if #mobs == 0 then notify("Melee", "Nenhum mob no alcance.", 2) return end
+    local t = mobs[1]
+    MeleeStrikeRemote:FireServer("Start", State.MeleeKind, nil)
+    task.delay(State.MeleeDelay, function()
+        MeleeStrikeRemote:FireServer("Hit", { t.instance })
+    end)
+    notify("Melee", "Golpe em " .. tostring(t.model.Name), 2)
+end)
+
+task.spawn(function()
+    while task.wait(0.15) do
+        if not State.AutoMelee then continue end
+        local hum = getHum()
+        if not hum or hum.Health <= 0 then continue end
+        local mobs = getNearbyMobs(State.MeleeRange)
+        if #mobs == 0 then continue end
+
+        pcall(function()
+            MeleeStrikeRemote:FireServer("Start", State.MeleeKind, nil)
+            task.wait(State.MeleeDelay)
+            local hits = {}
+            for i, m in ipairs(mobs) do
+                if i > 4 then break end
+                table.insert(hits, m.instance)
+            end
+            MeleeStrikeRemote:FireServer("Hit", hits)
+        end)
+        task.wait(State.MeleeInterval)
+    end
+end)
+
+-- AIMBOT
+local AimBox = Tabs.Combat:AddRightGroupbox("Aimbot")
+local AimbotToggle = AimBox:AddToggle("AimbotToggle", {
+    Text = "Ativar Aimbot",
+    Default = false,
+    Callback = function(v) State.Aimbot = v end,
+})
+AimbotToggle:AddKeyPicker("AimbotKey", { Default = "MB2", Mode = "Hold", Text = "Tecla" })
+AimBox:AddSlider("AimbotFOV", {
+    Text = "FOV", Default = 150, Min = 0, Max = 1000, Rounding = 0, Suffix = " px",
+    Callback = function(v) State.AimbotFOV = v end,
+})
+AimBox:AddSlider("AimbotSmooth", {
+    Text = "Suavidade", Default = 0.35, Min = 0.01, Max = 1, Rounding = 2,
+    Callback = function(v) State.AimbotSmooth = v end,
+})
+AimBox:AddDropdown("AimbotPart", {
+    Text = "Parte alvo",
+    Values = { "Head", "HumanoidRootPart", "UpperTorso" },
+    Default = "Head",
+    Callback = function(v) State.AimbotPart = v end,
+})
+
+local function getClosestPlayer()
+    local closest, shortest = nil, State.AimbotFOV
+    local mouse = UserInputService:GetMouseLocation()
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p == LocalPlayer then continue end
+        local char = p.Character
+        if not char then continue end
+        if State.AimbotTeamCheck and p.Team == LocalPlayer.Team then continue end
+        local part = char:FindFirstChild(State.AimbotPart)
+        if not part then continue end
+        local pos, onScreen = Camera:WorldToViewportPoint(part.Position)
+        if not onScreen then continue end
+        local d = (Vector2.new(pos.X, pos.Y) - mouse).Magnitude
+        if d > shortest then continue end
+        if State.AimbotWallCheck then
+            local ray = Ray.new(Camera.CFrame.Position, part.Position - Camera.CFrame.Position)
+            local hit = Workspace:FindPartOnRay(ray, LocalPlayer.Character)
+            if hit and not hit:IsDescendantOf(char) then continue end
+        end
+        shortest = d
+        closest = p
+    end
     return closest
 end
 
--- Loop de renderização que aplica a mira
 RunService.RenderStepped:Connect(function()
-    if not aimbotEnabled then return end
-
-    -- Verifica se a tecla de aimbot está sendo pressionada
-    local keybind = Library.Options.AimbotKey
-    if keybind and not keybind:GetState() then return end
-
+    if not State.Aimbot then return end
+    local key = Library.Options.AimbotKey
+    if key and not key:GetState() then return end
     local target = getClosestPlayer()
-    if target then
-        local part = target.Character:FindFirstChild(aimbotTargetPart)
-        if part then
-            -- Calcula o CFrame que aponta para o alvo e aplica suavidade
-            local targetCF = CFrame.new(Camera.CFrame.Position, part.Position)
-            Camera.CFrame = Camera.CFrame:Lerp(targetCF, aimbotSmoothness)
+    if not target then return end
+    local part = target.Character and target.Character:FindFirstChild(State.AimbotPart)
+    if not part then return end
+    local cf = CFrame.new(Camera.CFrame.Position, part.Position)
+    Camera.CFrame = Camera.CFrame:Lerp(cf, State.AimbotSmooth)
+end)
+
+-- ============================================================
+-- ABA SKILLS
+-- ============================================================
+local SkillBox = Tabs.Skill:AddLeftGroupbox("Skill Tree")
+
+SkillBox:AddButton("Listar todos os nodes (console F9)", function()
+    if not okSkill or not SkillService then
+        notify("Skills", "SkillService indisponível.", 3)
+        return
+    end
+    local ok, graph = pcall(SkillService.GetGraph)
+    if not ok or type(graph) ~= "table" then
+        notify("Skills", "Grafo indisponível.", 3)
+        return
+    end
+    local nodes = graph.Nodes or {}
+    local count = 0
+    print("===== FATED REALMS - SKILL NODES =====")
+    for id, node in pairs(nodes) do
+        count = count + 1
+        local kind = type(node) == "table" and node.Kind or "?"
+        local skill = type(node) == "table" and (node.Skill or node.Id) or "?"
+        print(string.format("%-40s  kind=%-12s  skill=%s", tostring(id), tostring(kind), tostring(skill)))
+    end
+    print("Total:", count)
+    notify("Skills", count .. " nodes impressos (F9).", 4)
+end)
+
+SkillBox:AddButton("Listar Loadout Keys (console F9)", function()
+    if not okConst or not Constants then
+        notify("Skills", "Constants indisponível.", 3)
+        return
+    end
+    local ok, keys = pcall(function()
+        return Constants.SkillGraph.LoadoutKeys
+    end)
+    print("===== LOADOUT KEYS =====")
+    if ok and type(keys) == "table" then
+        for k, v in pairs(keys) do print(tostring(k), "=>", tostring(v)) end
+    else
+        print("Falhou ao ler LoadoutKeys")
+    end
+    notify("Skills", "Loadouts impressos (F9).", 4)
+end)
+
+-- Auto Skill Buy
+SkillBox:AddToggle("AutoSkillBuyToggle", {
+    Text = "Auto Comprar Skills (mais baratas primeiro)",
+    Default = false,
+    Tooltip = "Tenta comprar cada node não possuído; server auto-equipa Active",
+    Callback = function(v) State.AutoSkillBuy = v end,
+})
+SkillBox:AddSlider("SkillBuyDelay", {
+    Text = "Delay entre compras",
+    Default = 0.15, Min = 0.10, Max = 1.0, Rounding = 2, Suffix = "s",
+    Tooltip = "Server tem rate limit de 0.08s entre Buys",
+    Callback = function(v) State.SkillBuyDelay = v end,
+})
+
+local unavailableSkills = {}
+local unavailableResetAt = 0
+local lastSkillBuyAt = 0
+
+task.spawn(function()
+    while task.wait(0.15) do
+        if not State.AutoSkillBuy then
+            unavailableSkills = {}
+            continue
+        end
+        if os.clock() - lastSkillBuyAt < State.SkillBuyDelay then continue end
+        if os.clock() - unavailableResetAt > 60 then
+            unavailableSkills = {}
+            unavailableResetAt = os.clock()
+        end
+
+        local ok, state = pcall(SkillService.GetState, LocalPlayer)
+        if not ok or not state then continue end
+
+        local owned = state.Owned or {}
+        local nodes = state.Nodes or {}
+
+        local target
+        for id, node in pairs(nodes) do
+            if not owned[id] and not unavailableSkills[id] then
+                target = { id = id, skillId = node.Skill or node.Id or id }
+                break
+            end
+        end
+        if not target then continue end
+
+        lastSkillBuyAt = os.clock()
+        local ok2, res, reason = pcall(function()
+            return SkillTreeRemote:InvokeServer("Buy", target.skillId)
+        end)
+
+        if ok2 and res == true then
+            unavailableSkills = {}  -- liberou filhos, retentar
+        elseif ok2 and res == false and reason == "Busy" then
+            -- rate limit interno; não marca como indisponível
+        else
+            unavailableSkills[target.id] = true
         end
     end
 end)
 
--- ============================================================
--- 5. ABA UI SETTINGS: PERSONALIZAÇÃO DE CORES E TEMAS
--- ============================================================
-local UIThemeGroup = Tabs.UISettings:AddGroupbox({
-    Side = "Left",
-    Name = "Aparência",
-    IconName = "palette",
+-- Auto Equip: server já auto-equipa Active ao comprar.
+-- Aqui só adicionamos botão manual caso queira trocar.
+local equipKey, equipNodeId = "", ""
+SkillBox:AddInput("EquipKey", {
+    Text = "Loadout Key",
+    Default = "",
+    Placeholder = "ex: Primary",
+    Callback = function(v) equipKey = v end,
 })
-
--- ThemeManager: adiciona o seletor de temas embutidos (Default, BBot, Fatality, etc.)
-ThemeManager:ApplyToTab(Tabs.UISettings)
-
--- ColorPicker personalizado para a cor de destaque (AccentColor)
-UIThemeGroup:AddColorPicker("AccentColor", {
-    Default = Color3.fromRGB(125, 85, 255), -- Roxo padrão
-    Title = "Cor de Destaque",
-    Transparency = 0,
-    Callback = function(Value)
-        Library.Scheme.AccentColor = Value
-        -- Tenta atualizar o tema ao vivo (pode não funcionar em todas as versões)
-        pcall(function()
-            ThemeManager:ThemeUpdate()
-        end)
-    end,
+SkillBox:AddInput("EquipNodeId", {
+    Text = "Node ID",
+    Default = "",
+    Placeholder = "ex: Fireball",
+    Callback = function(v) equipNodeId = v end,
 })
-
--- Botão para restaurar o tema padrão
-UIThemeGroup:AddButton("Resetar Tema para Padrão", function()
-    pcall(function()
-        ThemeManager:ApplyTheme("Default")
+SkillBox:AddButton("Equipar node no loadout", function()
+    if equipKey == "" or equipNodeId == "" then
+        notify("Skills", "Preencha Key e Node ID.", 2)
+        return
+    end
+    local ok, res, reason = pcall(function()
+        return SkillTreeRemote:InvokeServer("Equip", equipKey, equipNodeId)
     end)
-    Library:Notify({
-        Title = "Tema",
-        Description = "Tema restaurado para o padrão.",
-        Time = 3,
-    })
+    notify("Skills", ok and ("Equip: " .. tostring(res) .. (reason and (" / " .. tostring(reason)) or ""))
+        or ("Erro: " .. tostring(res)), 4)
 end)
 
 -- ============================================================
--- 6. CONFIGURAÇÕES FINAIS (SaveManager, etc.)
+-- ABA JOGADOR
 -- ============================================================
-SaveManager:BuildConfigSection(Tabs.UISettings)
+local PlayerBox = Tabs.Player:AddLeftGroupbox("Movimento")
+
+PlayerBox:AddSlider("WalkSpeed", {
+    Text = "WalkSpeed (client-side)",
+    Default = 16, Min = 16, Max = 200, Rounding = 0,
+    Tooltip = "Cuidado: anticheat do servidor pode detectar >16",
+    Callback = function(v)
+        State.WalkSpeed = v
+        local hum = getHum()
+        if hum then hum.WalkSpeed = v end
+    end,
+})
+
+PlayerBox:AddToggle("ForceSprint", {
+    Text = "Forçar Sprint (via remote legítimo)",
+    Default = false,
+    Tooltip = "Fira SetSprintingRemote(true, true, false); consome estamina",
+    Callback = function(v)
+        State.ForceSprint = v
+        if not v then
+            pcall(function() SetSprintingRemote:FireServer(false, true, false) end)
+        end
+    end,
+})
+
+task.spawn(function()
+    while task.wait(0.5) do
+        if State.ForceSprint then
+            pcall(function() SetSprintingRemote:FireServer(true, true, false) end)
+        end
+    end
+end)
+
+LocalPlayer.CharacterAdded:Connect(function(char)
+    task.wait(1)
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum then hum.WalkSpeed = State.WalkSpeed end
+end)
+
+-- ============================================================
+-- ABA UTILIDADES
+-- ============================================================
+local UtilBox = Tabs.Util:AddLeftGroupbox("Ações")
+
+UtilBox:AddButton("AFK (mantém online)", function()
+    AFKEvent:FireServer()
+    notify("AFK", "AFKEvent disparado.", 2)
+end)
+UtilBox:AddButton("Limpar Waypoint", function()
+    pcall(function() WaypointRemote:FireServer(nil) end)
+    notify("Waypoint", "Limpo.", 2)
+end)
+UtilBox:AddButton("Despawn do slot", function()
+    pcall(function() DespawnSlotRemote:InvokeServer() end)
+    notify("Despawn", "Enviado.", 2)
+end)
+UtilBox:AddButton("Respawn", function()
+    local ok, res = pcall(function() return RespawnRemote:InvokeServer(1) end)
+    notify("Respawn", "Enviado: " .. tostring(res), 2)
+end)
+
+-- ============================================================
+-- UI SETTINGS
+-- ============================================================
+ThemeManager:ApplyToTab(Tabs.UI)
+SaveManager:BuildConfigSection(Tabs.UI)
 SaveManager:LoadAutoloadConfig()
 
--- Notificação de carregamento
-Library:Notify({
-    Title = "Script Carregado",
-    Description = "Use RightControl para abrir/fechar o menu.",
-    Time = 5,
-})
+-- ============================================================
+-- DEBUG
+-- ============================================================
+task.spawn(function()
+    task.wait(2)
+    print("===== FATED REALMS HELPER v3 =====")
+    print("HarvestClient:", okHarvest and HarvestClient ~= nil)
+    print("MobClient:", okMob and MobClient ~= nil)
+    print("SkillService:", okSkill and SkillService ~= nil)
+    print("StaminaService:", okStam and StaminaService ~= nil)
+    print("clientWrapper:", clientWrapper ~= nil)
+    if okSkill and SkillService then
+        local ok, graph = pcall(SkillService.GetGraph)
+        if ok and type(graph) == "table" then
+            local count = 0
+            for _ in pairs(graph.Nodes or {}) do count = count + 1 end
+            print("Total nodes no grafo:", count)
+        end
+    end
+end)
+
+notify("Fated Realms Helper v3", "RightCtrl abre/fecha. Comece pela aba Skills → Listar nodes.", 6)
