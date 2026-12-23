@@ -257,7 +257,8 @@ local function raycastDown(pos)
     local ok, res = pcall(function()
         return WS:Raycast(pos + Vector3.new(0, 60, 0), Vector3.new(0, -200, 0), rcDown)
     end)
-    return ok and res and res.Position or nil
+    -- Devolve o Y do impacto (number); computeStandPoint soma 3 a esse valor.
+    return ok and res and res.Position.Y or nil
 end
 
 local UI = {}
@@ -1404,7 +1405,7 @@ spawnT(function()
                             if nm:find(tostring(term):lower(), 1, true) then match = true; break end
                         end
                         if match then
-                            local pos = o:IsA("Model") and getNodePos(o) or o.Position
+                            local pos = o:IsA("Model") and getNodePos(o) or (o:IsA("BasePart") and o.Position or nil)
                             if pos then
                                 local d = (pos - myPos).Magnitude
                                 if d <= maxD then
