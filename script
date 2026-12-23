@@ -1,10 +1,13 @@
 -- ============================================================
--- Fated Realms Helper v22
--- Base: v17 (897 linhas) + fixes v21
--- Novidades: Auto Harvest v2 (MeleeStrike Start+Hit + PivotTo, sem clique),
---            Auto Melee para jogadores, Kill Aura unificada (jogadores+mobs/bosses,
---            mesmas configs, modo Float via BodyVelocity), ESP v2 personalizavel
---            (Drops, Baus/Sacos, Recursos, Mobs, Players, Custom, estilos por grupo).
+-- Fated Realms Helper v23
+-- Base: v22 (fixes v21)
+-- Novidades v23:
+--   - Auto Coleta usa o protocolo real: InteractionRemote:FireServer(no) abre a sessao no
+--     servidor, que responde HarvestRemote "Started" (tool, kind) e o HarvestClient roda os
+--     swings. MeleeStrike Start+Hit virou fallback so para no sem tag Interaction.
+--   - ESP Recursos: HarvestNodes + MapHittables ordenados por distancia antes do cap (antes
+--     HarvestNodes consumia os 200 slots e arvores/arbustos de MapHittables nao apareciam).
+--   - Auto Melee jogadores, Kill Aura unificada (Float), Stamina infinita, ESP v2.
 -- ============================================================
 local repo = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/"
 local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
@@ -12,7 +15,7 @@ local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))
 local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
 ThemeManager:SetLibrary(Library); SaveManager:SetLibrary(Library)
 SaveManager:IgnoreThemeSettings()
-ThemeManager:SetFolder("FatedRealmsV22"); SaveManager:SetFolder("FatedRealmsV22/Game")
+ThemeManager:SetFolder("FatedRealmsV23"); SaveManager:SetFolder("FatedRealmsV23/Game")
 
 if _G.__FatedCleanup then pcall(_G.__FatedCleanup); _G.__FatedCleanup = nil end
 local Runtime = { Running = true }
@@ -67,6 +70,7 @@ local function getCam() return WS.CurrentCamera end
 local Sonar = require(RS:WaitForChild("Sonar"))
 local Remotes = RS:WaitForChild("Remotes")
 local HarvestRemote = Remotes:WaitForChild("HarvestRemote")
+local InteractionRemote = Remotes:WaitForChild("InteractionRemote")
 local MeleeStrikeRemote = Remotes:WaitForChild("MeleeStrikeRemote")
 local SkillTreeRemote = Remotes:WaitForChild("SkillTreeRemote")
 local WaypointRemote = Remotes:WaitForChild("WaypointRemote")
@@ -165,7 +169,7 @@ local CP = {
 }
 
 local Window = Library:CreateWindow({
-    Title="Fated Realms Helper v22", Footer="v22 - Harvest MeleeStrike + KA unificada + ESP v2",
+    Title="Fated Realms Helper v23", Footer="v23 - Coleta via InteractionRemote + ESP recursos ordenado",
     ToggleKeybind=Enum.KeyCode.RightControl, Center=true, AutoShow=true, Resizable=true,
 })
 local Tabs = {
@@ -198,23 +202,25 @@ local function matchesFilter(terms, ...)
     return false
 end
 
--- Pivo cacheado: nos de HarvestNodes/MapHittables nao tem BasePart, a posicao vem de GetPivot().
-local pivotCache = setmetatable({}, {__mode = "k"})
+-- Nos de HarvestNodes/MapHittables nao tem BasePart replicada: a posicao cai no GetPivot().
+-- Sem cache: o no renasce em outro ponto da regiao e um cache devolveria a posicao antiga.
 local function getNodePos(n)
     if not n or not n.Parent then return nil end
     if n:IsA("BasePart") then return n.Position end
     if n:IsA("Model") then
         local p = n.PrimaryPart or n:FindFirstChildWhichIsA("BasePart", true)
         if p then return p.Position end
-        local cached = pivotCache[n]
-        if cached then return cached end
         local ok, cf = pcall(function() return n:GetPivot() end)
-        if ok then
-            pivotCache[n] = cf.Position
-            return cf.Position
-        end
+        if ok then return cf.Position end
     end
     return nil
+end
+-- No em streaming sem partes: GetPivot() devolve CFrame na origem. Posicao zerada longe da
+-- origem e no nao carregado; usar isso empilharia ESP e alvo de coleta no centro do mapa.
+local function nodePosValid(pos, refPos)
+    if not pos then return false end
+    if pos.Magnitude < 1 and refPos and refPos.Magnitude > 20 then return false end
+    return true
 end
 local function getAdornee(t)
     if not t or not t.Parent then return nil end
@@ -378,7 +384,7 @@ local function findNearestHarvestNode(maxDist)
             if not matchesFilter(filt, label, o.Name, o:GetAttribute("NodeType"), o:GetAttribute("HittableType")) then return end
         end
         local p = getNodePos(o)
-        if not p then return end
+        if not nodePosValid(p, root.Position) then return end
         local d = flatDist(p, root.Position)
         if d < bestD then bestD = d; best = o end
     end
@@ -410,15 +416,18 @@ local function getCurrentHarvestNode()
 end
 
 local harvestLastBlocked, harvestLastBlockedAt = nil, 0
--- onHarvestRemote real (HarvestClient.lua 737-790):
---   "Started" -> arg23 = Instance (nó), arg24 = kind ("Mining"/"Woodcutting")
---   "Stopped" -> sem carga útil
---   "Blocked" -> arg24 = "NeedsTool" com arg25 table | arg24 = refusal com arg25 string
+-- onHarvestRemote real (HarvestClient.lua 727-773):
+--   "Started" -> a1 = HarvestTool (Tool que o servidor poe no personagem; e o que
+--                HarvestClient.GetCurrentNode devolve), a2 = kind ("Mining"/"Woodcutting")
+--   "Stopped" -> sem carga util
+--   "Blocked" -> a2 = "NeedsTool" com a3 table | a2 = refusal com a3 string
 trackC(HarvestRemote.OnClientEvent:Connect(function(action, a1, a2, a3)
     local now = os.clock()
     if action == "Started" then
         if typeof(a1) == "Instance" then
             print("[Harvest] Started:", a1:GetFullName(), tostring(a2))
+        else
+            print("[Harvest] Started:", tostring(a1), tostring(a2))
         end
     elseif action == "Blocked" then
         local code = (type(a2) == "string" and a2) or "Blocked"
@@ -435,39 +444,49 @@ end))
 -- FARM
 -- ============================================================
 local harvestState
-local computeStandPoint, teleportStand, fireHarvestStrike
+local computeStandPoint, teleportStand, fireHarvestStart, fireMeleeFallback, sessionMatchesNode, settleHumanoid
 
 local FarmLeft = Tabs.Farm:AddLeftGroupbox("Auto Coleta")
-UI.toggle(FarmLeft,"AutoHarvestToggle",{Text="Auto Harvest (Minérios + Árvores)",Default=false,Tooltip="MeleeStrike Start+Hit no nó + posicionamento por PivotTo",Callback=function(v) State.AutoHarvest=v end})
+UI.toggle(FarmLeft,"AutoHarvestToggle",{Text="Auto Harvest (Minérios + Árvores)",Default=false,Tooltip="Posiciona com PivotTo e dispara InteractionRemote no nó; o servidor abre a sessão e o HarvestClient dá os golpes",Callback=function(v) State.AutoHarvest=v end})
 UI.slider(FarmLeft,"AutoHarvestRange",{Text="Raio busca",Default=300,Min=8,Max=1000,Rounding=0,Suffix=" studs",Callback=function(v) State.AutoHarvestRange=v end})
 UI.slider(FarmLeft,"AutoHarvestDist",{Text="Distância do nó",Default=5,Min=2,Max=10,Rounding=1,Suffix=" studs",Callback=function(v) State.AutoHarvestDist=v end})
 UI.slider(FarmLeft,"AutoHarvestReclick",{Text="Cooldown por nó",Default=1.0,Min=0.3,Max=10,Rounding=1,Suffix="s",Callback=function(v) State.AutoHarvestCooldown=v end})
-UI.toggle(FarmLeft,"HarvestReinforce",{Text="Reforçar Hit (HarvestRemote)",Default=false,Tooltip="Envia HarvestRemote:FireServer('Hit') extra durante a sessão",Callback=function(v) State.HarvestReinforce=v end})
+UI.toggle(FarmLeft,"HarvestReinforce",{Text="Reforçar Hit (HarvestRemote)",Default=false,Tooltip="Envia HarvestRemote:FireServer('Hit') extra durante a sessão (o HarvestClient já manda Hit no ritmo do swing)",Callback=function(v) State.HarvestReinforce=v end})
 UI.slider(FarmLeft,"HarvestHitInterval",{Text="Intervalo reforço",Default=0.5,Min=0.2,Max=2,Rounding=2,Suffix="s",Callback=function(v) State.HarvestHitInterval=v end})
 UI.input(FarmLeft,"HarvestFilter",{Text="Filtrar nome (vazio=todos)",Default="",Callback=function(v) State.HarvestFilter=v end})
 
 local FarmRight = Tabs.Farm:AddRightGroupbox("Debug / Testes")
 UI.button(FarmRight,"Scan recursos",function()
-    print("===== SCAN v22 =====")
-    local counts, total = {}, 0
-    local hn = WS:FindFirstChild("HarvestNodes")
-    if hn then
-        for _, o in ipairs(hn:GetChildren()) do
+    print("===== SCAN v23 =====")
+    local counts, total, tagged, withInteraction = {}, 0, 0, 0
+    local sample = nil
+    local function scanFolder(folderName)
+        local f = WS:FindFirstChild(folderName)
+        if not f then return end
+        for _, o in ipairs(f:GetChildren()) do
             total += 1
             local k = classifyNode(o)
             counts[k] = (counts[k] or 0) + 1
+            local okT, t = pcall(function() return o:HasTag("Interaction") end)
+            if okT and t then tagged += 1 end
+            if o:GetAttribute("Interaction") ~= nil then withInteraction += 1 end
+            if not sample and folderName == "MapHittables" and o:GetAttribute("HittableType") ~= nil then
+                sample = o
+            end
         end
     end
-    local mh = WS:FindFirstChild("MapHittables")
-    if mh then
-        for _, o in ipairs(mh:GetChildren()) do
-            total += 1
-            local k = classifyNode(o)
-            counts[k] = (counts[k] or 0) + 1
-        end
-    end
+    scanFolder("HarvestNodes")
+    scanFolder("MapHittables")
     for k, v in pairs(counts) do print(string.format("  %s: %d", tostring(k), v)) end
-    print("Total:", total, "| Defina o filtro pelo nome traduzido ou pelo NodeType.")
+    print(string.format("Total: %d | tag Interaction: %d | attr Interaction: %d", total, tagged, withInteraction))
+    if sample then
+        local okTags, tags = pcall(function() return table.concat(CS:GetTags(sample), ",") end)
+        local okKids, kids = pcall(function() return #sample:GetChildren() end)
+        print(string.format("  amostra: %s | HittableType=%s Interaction=%s Range=%s tags=%s pos=%s children=%s",
+            sample:GetFullName(), tostring(sample:GetAttribute("HittableType")),
+            tostring(sample:GetAttribute("Interaction")), tostring(sample:GetAttribute("Range")),
+            okTags and tags or "?", tostring(getNodePos(sample)), okKids and tostring(kids) or "?"))
+    end
     local drops = WS:FindFirstChild("LootDrops")
     local chests = WS:FindFirstChild("Chests")
     print("LootDrops:", drops and #drops:GetChildren() or 0, "| Chests:", chests and #chests:GetChildren() or 0)
@@ -481,29 +500,35 @@ UI.button(FarmRight,"Testar coleta no nó mais próximo",function()
     local kind = harvestKindFor(node)
     if not kind then return notify("Teste","Nó sem Kind mapeado: "..node.Name,3) end
     local stand, look = computeStandPoint(root, node, kind, State.AutoHarvestDist)
-    if stand then teleportStand(stand, look); task.wait(0.08) end
-    local strikeKind = State.MeleeKind or "Punch"
-    harvestState.node = node; harvestState.kind = kind; harvestState.strikeKind = strikeKind
+    if stand then teleportStand(stand, look); task.wait(0.12) end
+    settleHumanoid()
+    harvestState.node = node; harvestState.kind = kind
     harvestState.stand = stand; harvestState.look = look
-    harvestState.stage = "attempt"; harvestState.attempts = 1; harvestState.triedOther = false
-    harvestState.attemptAt = os.clock(); harvestState.blockedAt = harvestLastBlockedAt
-    fireHarvestStrike(node, strikeKind)
-    notify("Teste", string.format("%s (%s, Start=%s) a %.1f studs", node.Name, kind, strikeKind, dist or -1), 4)
+    harvestState.stage = "start"; harvestState.stageAt = os.clock()
+    harvestState.attempts = 1; harvestState.blockedAt = harvestLastBlockedAt
+    harvestState.lastHitAt = 0
+    local okTags, tags = pcall(function() return table.concat(CS:GetTags(node), ",") end)
+    print(string.format("[Harvest v23] Teste: %s (%s) a %.1f studs | Interaction=%s Range=%s tags=%s pos=%s",
+        node.Name, kind, dist or -1,
+        tostring(node:GetAttribute("Interaction")), tostring(node:GetAttribute("Range")),
+        okTags and tags or "?", tostring(getNodePos(node))))
+    fireHarvestStart(node)
+    notify("Teste", string.format("%s (%s) a %.1f studs — Interaction=%s Range=%s", node.Name, kind, dist or -1,
+        tostring(node:GetAttribute("Interaction")), tostring(node:GetAttribute("Range"))), 5)
 end)
 
--- AUTO HARVEST v22
--- Fluxo: posiciona (PivotTo, sem MoveTo) -> MeleeStrikeRemote "Start"(kind de ARMA) -> "Hit"({node}) ->
--- servidor abre sessão e envia HarvestRemote "Started" -> HarvestClient roda os swings ->
--- mantém posição parada (MoveGrace=0.3 s) -> ao terminar, próximo nó.
--- "Start" usa o kind de arma (MeleeStrike.lua 1402: character.Kind = "Punch"/"Sword");
--- o kind de coleta (Mining/Woodcutting) é derivado do nó pelo servidor.
-harvestState = { node=nil, kind=nil, strikeKind=nil, stand=nil, look=nil, stage=nil, attempts=0, triedOther=false, attemptAt=0, blockedAt=0, lastHitAt=0 }
+-- AUTO HARVEST v23
+-- Fluxo real (HarvestClient.lua): posiciona (PivotTo, sem MoveTo) -> InteractionRemote:FireServer(no)
+-- -> servidor valida tag e attr "Interaction", distancia <= (Range do no ou Reach do kind) + 8
+-- e responde HarvestRemote "Started" (tool, kind) -> HarvestClient espera a tool chegar, toca a
+-- animacao e manda HarvestRemote "Hit" sozinho, cancelando com "Stop" se MoveDirection > 0 depois
+-- de MoveGrace (0.3s), se pular ou se a distancia HRP<->tool passar de Reach + 3.
+-- O helper so mantem a posicao e observa a sessao. No sem tag "Interaction": fallback
+-- MeleeStrikeRemote Start+Hit (caminho da v22).
+harvestState = { node=nil, kind=nil, stand=nil, look=nil, stage=nil, attempts=0, stageAt=0, blockedAt=0, lastHitAt=0 }
 local harvestIdleAt = 0
-local STRIKE_KINDS = {"Punch", "Sword"}
-local function otherStrikeKind(k)
-    local i = table.find(STRIKE_KINDS, k) or 0
-    return STRIKE_KINDS[(i % #STRIKE_KINDS) + 1]
-end
+-- Falhas por no: o cooldown cresce (8s, 16s, 24s... ate 120s) para nao travar no no mais proximo.
+local harvestFails = setmetatable({}, {__mode = "k"})
 
 computeStandPoint = function(root, node, kind, dist)
     local np = getNodePos(node)
@@ -538,23 +563,43 @@ local function keepStanding(st)
         teleportStand(st.stand, st.look)
     end
 end
-fireHarvestStrike = function(node, strikeKind)
-    local sk = strikeKind or State.MeleeKind or "Punch"
-    pcall(function() MeleeStrikeRemote:FireServer("Start", sk, nil) end)
+-- Zera MoveDirection pendente: PivotTo nao mexe nele, mas um MoveTo anterior (approachNode do
+-- cliente, botao de andar) deixa o Humanoid em movimento e o HarvestClient cancela com Stop.
+settleHumanoid = function()
+    local hum = getHum()
+    if hum then pcall(function() hum:Move(Vector3.zero, false) end) end
+end
+fireHarvestStart = function(node)
+    -- Unico disparo: repetir InteractionRemote no mesmo no toggla/derruba a sessao no cliente.
+    pcall(function() InteractionRemote:FireServer(node) end)
+end
+fireMeleeFallback = function(node)
+    pcall(function() MeleeStrikeRemote:FireServer("Start", State.MeleeKind or "Punch", nil) end)
     task.wait(0.1)
     pcall(function() MeleeStrikeRemote:FireServer("Hit", {node}) end)
+end
+-- GetCurrentNode() devolve a HarvestTool (nao o no): compara pela posicao da tool com o no.
+sessionMatchesNode = function(node)
+    local cur = getCurrentHarvestNode()
+    if cur == nil or cur == node then return true end
+    if typeof(cur) ~= "Instance" then return true end
+    local npos = getNodePos(node)
+    if not npos then return true end
+    local okP, cpos = pcall(function() return cur:GetPivot().Position end)
+    if not okP or typeof(cpos) ~= "Vector3" then return true end
+    return flatDist(cpos, npos) <= 14
 end
 
 spawnT(function()
     local lastLog = 0
     while Runtime.Running do
         if not State.AutoHarvest then
-            if harvestState.node then
+            if harvestState.node and harvestState.stage == "active" then
                 pcall(function() HarvestRemote:FireServer("Stop") end)
-                harvestState.node = nil
-                harvestState.stage = nil
             end
-            task.wait(0.5)
+            harvestState.node = nil
+            harvestState.stage = nil
+            task.wait(0.4)
             continue
         end
 
@@ -563,29 +608,39 @@ spawnT(function()
         if isFighting() or floatBusy() then task.wait(0.25); continue end
 
         local node = harvestState.node
-        if node and (not node.Parent or (getNodeHealth(node) or 1) <= 0) then
-            harvestState.node = nil
-            harvestState.stage = nil
-            node = nil
+        if node then
+            local hp0 = getNodeHealth(node)
+            local hl0 = node:GetAttribute("HitsLeft")
+            if not node.Parent
+                or node:GetAttribute("Broken") == true
+                or (hp0 ~= nil and hp0 <= 0)
+                or (hp0 == nil and type(hl0) == "number" and hl0 <= 0) then
+                harvestState.node = nil
+                harvestState.stage = nil
+                node = nil
+            end
         end
 
-        if not node then
-            if isHarvesting() then
-                -- Sessão viva sem nó alvo (ex.: coleta manual): espera encerrar; se travar, Stop.
-                if harvestIdleAt == 0 then
-                    harvestIdleAt = os.clock()
-                elseif os.clock() - harvestIdleAt > 8 then
-                    harvestIdleAt = 0
-                    pcall(function() HarvestRemote:FireServer("Stop") end)
-                end
-                task.wait(0.25); continue
+        local active = isHarvesting()
+
+        if active and not node then
+            -- Sessao viva sem alvo do helper (coleta manual): espera encerrar; se travar, Stop.
+            if harvestIdleAt == 0 then
+                harvestIdleAt = os.clock()
+            elseif os.clock() - harvestIdleAt > 8 then
+                harvestIdleAt = 0
+                pcall(function() HarvestRemote:FireServer("Stop") end)
             end
-            harvestIdleAt = 0
+            task.wait(0.25); continue
+        end
+        harvestIdleAt = 0
+
+        if not node then
             local cand, dist = findNearestHarvestNode(State.AutoHarvestRange)
             if not cand then
                 if os.clock() - lastLog > 20 then
                     lastLog = os.clock()
-                    print("[Harvest v22] Nenhum nó coletável no raio.")
+                    print("[Harvest v23] Nenhum nó coletável no raio.")
                 end
                 task.wait(0.45)
                 continue
@@ -595,113 +650,126 @@ spawnT(function()
             local stand, look = computeStandPoint(root, cand, kind, State.AutoHarvestDist)
             if not stand then harvestCooldown[cand] = os.clock() + 30; task.wait(0.2); continue end
             teleportStand(stand, look)
-            task.wait(0.07)
-            local strikeKind = State.MeleeKind or "Punch"
+            task.wait(0.10)
+            settleHumanoid()
+            task.wait(0.04)
             harvestState.node = cand
             harvestState.kind = kind
-            harvestState.strikeKind = strikeKind
             harvestState.stand = stand
             harvestState.look = look
-            harvestState.stage = "attempt"
+            harvestState.stage = "start"
+            harvestState.stageAt = os.clock()
             harvestState.attempts = 1
-            harvestState.triedOther = false
-            harvestState.attemptAt = os.clock()
             harvestState.blockedAt = harvestLastBlockedAt
             harvestState.lastHitAt = 0
             if os.clock() - lastLog > 2 then
                 lastLog = os.clock()
-                print(string.format("[Harvest v22] Tentativa: %s (%s, Start=%s) a %.1f studs", cand.Name, kind, strikeKind, dist or -1))
+                print(string.format("[Harvest v23] Alvo: %s (%s) a %.1f studs", cand.Name, kind, dist or -1))
             end
-            fireHarvestStrike(cand, strikeKind)
+            fireHarvestStart(cand)
             continue
         end
 
-        local cur = getCurrentHarvestNode()
-        local sameNode = (cur == nil) or (cur == node)
-        if not sameNode and typeof(cur) == "Instance" and typeof(node) == "Instance" then
-            local okRel, rel = pcall(function() return cur:IsDescendantOf(node) or node:IsDescendantOf(cur) end)
-            sameNode = (okRel and rel == true)
-        end
-        -- Sessão viva conta como ativa mesmo se o servidor devolver outro Instance no GetCurrentNode:
-        -- o alvo só troca depois que a sessão encerra, e o Stop/cooldown parte daqui.
-        local active = isHarvesting()
-        if active and not sameNode and os.clock() - lastLog > 3 then
-            lastLog = os.clock()
-            local okCur, curName = pcall(function() return cur:GetFullName() end)
-            print("[Harvest v22] Sessão em instância diferente:", okCur and curName or tostring(cur), "| alvo:", node:GetFullName())
-        end
-        if active then
-            harvestState.stage = "active"
-            keepStanding(harvestState)
-            if State.HarvestReinforce and harvestState.lastHitAt + State.HarvestHitInterval <= os.clock() then
-                harvestState.lastHitAt = os.clock()
-                pcall(function() HarvestRemote:FireServer("Hit") end)
+        local now = os.clock()
+
+        if harvestState.stage == "start" then
+            if active then
+                if sessionMatchesNode(node) then
+                    harvestState.stage = "active"
+                else
+                    -- Sessao manual em outro no: nao e nossa, solta o alvo.
+                    harvestState.node = nil
+                    harvestState.stage = nil
+                    task.wait(0.2); continue
+                end
+            elseif harvestLastBlockedAt > harvestState.blockedAt then
+                local reason = tostring(harvestLastBlocked)
+                if reason:find("NeedsTool", 1, true) then
+                    print(string.format("[Harvest v23] NeedsTool em %s; ferramenta da tier ausente.", node.Name))
+                    harvestFails[node] = (harvestFails[node] or 0) + 1
+                    harvestCooldown[node] = now + math.max(State.AutoHarvestCooldown, math.min(120, 15 * harvestFails[node]))
+                else
+                    print(string.format("[Harvest v23] Blocked (%s) em %s; cooldown.", reason, node.Name))
+                    harvestFails[node] = (harvestFails[node] or 0) + 1
+                    harvestCooldown[node] = now + math.max(State.AutoHarvestCooldown, math.min(120, 12 * harvestFails[node]))
+                end
+                harvestState.node = nil
+                harvestState.stage = nil
+                task.wait(0.15); continue
+            elseif now - harvestState.stageAt > 1.0 then
+                local tagged = false
+                pcall(function() tagged = node:HasTag("Interaction") end)
+                if not tagged and harvestState.attempts < 3 then
+                    harvestState.attempts += 1
+                    harvestState.stageAt = now
+                    if os.clock() - lastLog > 2 then
+                        lastLog = os.clock()
+                        print(string.format("[Harvest v23] %s sem tag Interaction; fallback MeleeStrike (%d)", node.Name, harvestState.attempts))
+                    end
+                    fireMeleeFallback(node)
+                    continue
+                elseif harvestState.attempts < 2 then
+                    harvestState.attempts += 1
+                    harvestState.stageAt = now
+                    local s2, l2 = computeStandPoint(root, node, harvestState.kind, math.max(2.5, State.AutoHarvestDist - 1.5))
+                    if s2 then
+                        harvestState.stand = s2
+                        harvestState.look = l2
+                        teleportStand(s2, l2)
+                        task.wait(0.10)
+                        settleHumanoid()
+                        task.wait(0.04)
+                    end
+                    if os.clock() - lastLog > 2 then
+                        lastLog = os.clock()
+                        print(string.format("[Harvest v23] Sem Started em %s; reenviando InteractionRemote (Interaction=%s Range=%s tag=%s)",
+                            node.Name, tostring(node:GetAttribute("Interaction")), tostring(node:GetAttribute("Range")), tostring(tagged)))
+                    end
+                    fireHarvestStart(node)
+                    continue
+                else
+                    harvestFails[node] = (harvestFails[node] or 0) + 1
+                    harvestCooldown[node] = now + math.max(State.AutoHarvestCooldown, math.min(120, 8 * harvestFails[node]))
+                    if os.clock() - lastLog > 2 then
+                        lastLog = os.clock()
+                        print(string.format("[Harvest v23] Sem resposta do servidor em %s (Interaction=%s Range=%s tag=%s); cooldown.",
+                            node.Name, tostring(node:GetAttribute("Interaction")), tostring(node:GetAttribute("Range")), tostring(tagged)))
+                    end
+                    harvestState.node = nil
+                    harvestState.stage = nil
+                    task.wait(0.15); continue
+                end
             end
-            task.wait(0.1)
-            continue
+            task.wait(0.06); continue
         end
 
         if harvestState.stage == "active" then
-            harvestCooldown[node] = os.clock() + math.max(State.AutoHarvestCooldown, 0.2)
+            if active and sessionMatchesNode(node) then
+                keepStanding(harvestState)
+                if State.HarvestReinforce and harvestState.lastHitAt + State.HarvestHitInterval <= now then
+                    harvestState.lastHitAt = now
+                    pcall(function() HarvestRemote:FireServer("Hit") end)
+                end
+                task.wait(0.08); continue
+            end
+            -- Sessao encerrou (no quebrou, Stopped, distancia ou movimento no cliente).
+            local hp = getNodeHealth(node)
+            local hl = node:GetAttribute("HitsLeft")
+            local gone = (not node.Parent) or node:GetAttribute("Broken") == true
+                or (hp ~= nil and hp <= 0)
+                or (hp == nil and type(hl) == "number" and hl <= 0)
+            -- Sessao que chegou a Started conta como resposta do servidor: zera o contador de falhas.
+            harvestFails[node] = nil
+            harvestCooldown[node] = now + (gone and math.max(State.AutoHarvestCooldown, 0.2) or math.max(State.AutoHarvestCooldown, 1.5))
             harvestState.node = nil
             harvestState.stage = nil
-            task.wait(0.05)
-            continue
+            task.wait(0.05); continue
         end
 
-        if harvestLastBlockedAt > harvestState.blockedAt then
-            local reason = tostring(harvestLastBlocked)
-            if reason:find("NeedsTool", 1, true) then
-                -- Bloqueio por ferramenta (Harvesting.Tools.Enabled): servidor exige Pickaxe/Hatchet da tier.
-                print(string.format("[Harvest v22] NeedsTool em %s; ferramenta da tier ausente.", node.Name))
-                harvestCooldown[node] = os.clock() + math.max(State.AutoHarvestCooldown, 15)
-                harvestState.node = nil
-                harvestState.stage = nil
-                task.wait(0.2)
-                continue
-            end
-            if not harvestState.triedOther then
-                harvestState.triedOther = true
-                local prev = harvestState.strikeKind or State.MeleeKind or "Punch"
-                harvestState.strikeKind = otherStrikeKind(prev)
-                harvestState.blockedAt = harvestLastBlockedAt
-                harvestState.attemptAt = os.clock()
-                print(string.format("[Harvest v22] Bloqueado (%s) em %s; tentando Start=%s", reason, node.Name, harvestState.strikeKind))
-                fireHarvestStrike(node, harvestState.strikeKind)
-                continue
-            end
-            print(string.format("[Harvest v22] Bloqueado (%s) em %s; cooldown.", reason, node.Name))
-            harvestCooldown[node] = os.clock() + math.max(State.AutoHarvestCooldown, 6)
-            harvestState.node = nil
-            harvestState.stage = nil
-            task.wait(0.2)
-            continue
-        end
-
-        if os.clock() - harvestState.attemptAt < 1.5 then task.wait(0.08); continue end
-
-        if harvestState.attempts < 2 then
-            harvestState.attempts += 1
-            harvestState.attemptAt = os.clock()
-            local s2, l2 = computeStandPoint(root, node, harvestState.kind, math.max(2.5, State.AutoHarvestDist - 2))
-            if s2 then
-                harvestState.stand = s2
-                harvestState.look = l2
-                teleportStand(s2, l2)
-                task.wait(0.07)
-            end
-            fireHarvestStrike(node, harvestState.strikeKind or State.MeleeKind or "Punch")
-            continue
-        end
-
-        harvestCooldown[node] = os.clock() + math.max(State.AutoHarvestCooldown, 8)
-        if os.clock() - lastLog > 3 then
-            lastLog = os.clock()
-            print(string.format("[Harvest v22] Sem resposta do servidor em %s; cooldown.", node.Name))
-        end
+        -- Estagio desconhecido: solta o alvo.
         harvestState.node = nil
         harvestState.stage = nil
-        task.wait(0.2)
+        task.wait(0.1)
     end
     pcall(function() HarvestRemote:FireServer("Stop") end)
 end)
@@ -1324,28 +1392,40 @@ spawnT(function()
         if State.ESPNodes then
             local st = styleOf("ESPNodes")
             local filt = parseMulti(State.ESPNodesFilter)
-            local n = 0
+            -- Junta os dois containers e ordena por distancia ANTES do cap: antes HarvestNodes
+            -- (minerios) consumia os 200 slots e MapHittables (arvores/arbustos) nunca aparecia.
+            local cands = {}
             local function consider(o)
-                if n >= cap or not o or not o.Parent then return end
+                if not o or not o.Parent then return end
                 local label = classifyNode(o)
                 if filt and not matchesFilter(filt, label, o.Name, o:GetAttribute("NodeType"), o:GetAttribute("HittableType")) then return end
                 local pos = getNodePos(o)
-                if not pos then return end
+                if not nodePosValid(pos, myPos) then return end
                 local d = (pos - myPos).Magnitude
                 if d > maxD then return end
-                seen[o] = true
-                local hp = o:GetAttribute("Health")
-                local mhp = o:GetAttribute("MaxHealth")
-                local hitsLeft = o:GetAttribute("HitsLeft")
-                local hTxt = hp and (mhp and (hp.."/"..mhp) or tostring(hp)) or (hitsLeft ~= nil and ("Hits:"..tostring(hitsLeft)) or nil)
-                local typ = o:GetAttribute("NodeType") or o:GetAttribute("HittableType")
-                setESP(o, pos, st, mkText(label, d, hTxt, typ), showTxt)
-                n += 1
+                cands[#cands+1] = { o = o, pos = pos, d = d, label = label }
             end
             local hn = WS:FindFirstChild("HarvestNodes")
             if hn then for _, o in ipairs(hn:GetChildren()) do consider(o) end end
             local mh = WS:FindFirstChild("MapHittables")
             if mh then for _, o in ipairs(mh:GetChildren()) do consider(o) end end
+            table.sort(cands, function(a, b) return a.d < b.d end)
+            for i = 1, math.min(#cands, cap) do
+                local c = cands[i]
+                local o = c.o
+                seen[o] = true
+                local hp = o:GetAttribute("Health")
+                local mhp = o:GetAttribute("MaxHealth")
+                local hitsLeft = o:GetAttribute("HitsLeft")
+                local hTxt = nil
+                if type(hp) == "number" then
+                    hTxt = type(mhp) == "number" and string.format("%d/%d", math.floor(hp), math.floor(mhp)) or tostring(math.floor(hp))
+                elseif type(hitsLeft) == "number" then
+                    hTxt = "Hits:"..tostring(math.floor(hitsLeft))
+                end
+                local typ = o:GetAttribute("NodeType") or o:GetAttribute("HittableType")
+                setESP(o, c.pos, st, mkText(c.label, c.d, hTxt, typ), showTxt)
+            end
         end
 
         if State.ESPDrops then
@@ -1483,4 +1563,4 @@ pcall(function() ThemeManager:ApplyToTab(Tabs.UI) end)
 pcall(function() SaveManager:BuildConfigSection(Tabs.UI) end)
 pcall(function() SaveManager:LoadAutoloadConfig() end)
 
-notify("Fated Realms v22", "Harvest v2 (MeleeStrike), Auto Melee players, Kill Aura unificada, ESP v2 com drops/baús e estilos por grupo.", 7)
+notify("Fated Realms v23", "Coleta via InteractionRemote (HarvestClient), Auto Melee players, Kill Aura unificada, ESP v2 ordenado por distancia.", 7)
