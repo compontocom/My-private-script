@@ -1,5 +1,5 @@
 -- ============================================================
--- Fated Realms Helper v17
+-- Fated Realms Helper v21
 -- Fixes: KillAura modes (Normal/Above/Below/Spin/Orbit/UpDown/Float),
 --        ESP trees/bushes (MapHittables+PurgatoryMap),
 --        Auto Harvest click via screen-pos + sem auto-equip/hotbar (causava dash)
@@ -10,13 +10,15 @@ local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))
 local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
 ThemeManager:SetLibrary(Library); SaveManager:SetLibrary(Library)
 SaveManager:IgnoreThemeSettings()
-ThemeManager:SetFolder("FatedRealmsV17"); SaveManager:SetFolder("FatedRealmsV17/Game")
+ThemeManager:SetFolder("FatedRealmsV21"); SaveManager:SetFolder("FatedRealmsV21/Game")
 
 if _G.__FatedCleanup then pcall(_G.__FatedCleanup); _G.__FatedCleanup = nil end
+local Runtime = { Running = true }
 _G.__FatedThreads = {}; _G.__FatedConns = {}
 local function spawnT(fn) local t=task.spawn(fn); table.insert(_G.__FatedThreads,t); return t end
 local function trackC(c) table.insert(_G.__FatedConns,c); return c end
 _G.__FatedCleanup = function()
+    Runtime.Running = false
     for _,t in ipairs(_G.__FatedThreads or {}) do pcall(task.cancel,t) end
     _G.__FatedThreads = {}
     for _,c in ipairs(_G.__FatedConns or {}) do pcall(function() c:Disconnect() end) end
@@ -24,6 +26,15 @@ _G.__FatedCleanup = function()
     pcall(function() game:GetService("RunService"):UnbindFromRenderStep("FatedAimbot") end)
     pcall(function() game:GetService("RunService"):UnbindFromRenderStep("FatedWS") end)
     pcall(function() local f=workspace:FindFirstChild("FatedRealms_ESP"); if f then f:Destroy() end end)
+    pcall(function()
+        local lp = game:GetService("Players").LocalPlayer
+        local ch = lp and lp.Character
+        local root = ch and ch:FindFirstChild("HumanoidRootPart")
+        local mover = root and root:FindFirstChild("FatedFloatHold")
+        if mover then mover:Destroy() end
+        local mobMover = root and root:FindFirstChild("FatedMobFloatHold")
+        if mobMover then mobMover:Destroy() end
+    end)
     _G.__FatedInfiniteStamina = false
 end
 
@@ -31,6 +42,7 @@ local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local RunS = game:GetService("RunService")
 local UIS = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
 local WS = game:GetService("Workspace")
 local CS = game:GetService("CollectionService")
 local VU = game:GetService("VirtualUser")
@@ -82,6 +94,9 @@ local State = {
     KillAuraRange=500, KillAuraReach=8, KillAuraDelay=0.15,
     KillAuraInterval=0.40, KillAuraTeamCheck=true, KillAuraMaxTargets=4,
     KillAuraFollowDist=6,
+    KillAuraMobs=false, KillAuraMobMode="Normal",
+    KillAuraMobRange=500, KillAuraMobReach=8, KillAuraMobDelay=0.15,
+    KillAuraMobInterval=0.40, KillAuraMobFollowDist=6,
     AutoSkillBuy=false, SkillBuyDelay=0.15,
     Aimbot=false, AimbotHoldMode=true, AimbotFOV=150, AimbotSmooth=0.35, AimbotPart="Head",
     AimbotTeamCheck=true, AimbotWallCheck=true,
@@ -114,7 +129,7 @@ local CP = {
 }
 
 local Window = Library:CreateWindow({
-    Title="Fated Realms Helper v17", Footer="v17 - KillAura modes + Trees ESP",
+    Title="Fated Realms Helper v21", Footer="v21 - Harvest via InteractionService + MobClient indexado",
     ToggleKeybind=Enum.KeyCode.RightControl, Center=true, AutoShow=true, Resizable=true,
 })
 local Tabs = {
@@ -142,10 +157,20 @@ local function getNodePos(n)
     return nil
 end
 local function getAdornee(t)
-    if not t then return nil end
-    if t:IsA("BasePart") then return t end
+    if not t or not t.Parent then return nil end
+    if t:IsA("BasePart") or t:IsA("Attachment") then return t end
     if t:IsA("Model") then
-        return t.PrimaryPart or t:FindFirstChild("HumanoidRootPart") or t:FindFirstChild("Head") or t:FindFirstChildWhichIsA("BasePart", true)
+        local candidates = {
+            t.PrimaryPart,
+            t:FindFirstChild("HumanoidRootPart", true),
+            t:FindFirstChild("Head", true),
+            t:FindFirstChildWhichIsA("BasePart", true),
+        }
+        for _, candidate in ipairs(candidates) do
+            if candidate and (candidate:IsA("BasePart") or candidate:IsA("Attachment")) then
+                return candidate
+            end
+        end
     end
     return nil
 end
@@ -188,8 +213,10 @@ local function applyWS()
     if State.WalkSpeed<=16 then return end
     local h=getHum(); if h and h.WalkSpeed~=State.WalkSpeed then pcall(function() h.WalkSpeed=State.WalkSpeed end) end
 end
-trackC(RunS.Heartbeat:Connect(applyWS))
-pcall(function() RunS:BindToRenderStep("FatedWS", Enum.RenderPriority.Last.Value, applyWS) end)
+local wsBound = pcall(function()
+    RunS:BindToRenderStep("FatedWS", Enum.RenderPriority.Last.Value, applyWS)
+end)
+if not wsBound then warn("[WalkSpeed] Não foi possível registrar RenderStep; usando Heartbeat.") trackC(RunS.Heartbeat:Connect(applyWS)) end
 trackC(LP.CharacterAdded:Connect(function(ch) task.wait(0.5); local h=ch:FindFirstChildOfClass("Humanoid"); if h and State.WalkSpeed>16 then pcall(function() h.WalkSpeed=State.WalkSpeed end) end end))
 local afkConn
 local function setupAFK()
@@ -260,14 +287,18 @@ local function getNodeList()
     return list
 end
 
+-- Evita insistir no mesmo recurso depois de uma tentativa de coleta.
+local harvestCooldown = setmetatable({}, {__mode = "k"})
 local function findNearestNode(maxDist)
     local root=getRoot(); if not root then return nil, math.huge end
+    local now = os.clock()
     local best, bestD = nil, maxDist or math.huge
     local filt = State.HarvestFilter~="" and State.HarvestFilter:lower() or nil
     for _,o in ipairs(getNodeList()) do
         if o.Parent then
             local hp=o:GetAttribute("Health")
-            if hp==nil or hp>0 then
+            local cooling = harvestCooldown[o] and harvestCooldown[o] > now
+            if not cooling and (hp==nil or hp>0) then
                 local ok=true
                 if filt then
                     local nt=classifyNode(o):lower()
@@ -284,10 +315,20 @@ local function findNearestNode(maxDist)
     return best, bestD
 end
 
+local harvestErrorAt = 0
 local isHarvesting = function()
     if not okHarvest or not HarvestClient then return false end
-    local ok, v = pcall(function() return HarvestClient.IsHarvesting() end)
-    return ok and v==true
+    local ok, value = pcall(function()
+        return HarvestClient.IsHarvesting()
+    end)
+    if not ok then
+        if os.clock() - harvestErrorAt > 5 then
+            harvestErrorAt = os.clock()
+            warn("[Harvest] IsHarvesting falhou:", tostring(value))
+        end
+        return false
+    end
+    return value == true
 end
 
 -- Listener de eventos do HarvestRemote
@@ -303,12 +344,12 @@ end))
 local FarmLeft = Tabs.Farm:AddLeftGroupbox("Auto Coleta")
 UI.toggle(FarmLeft,"AutoHarvestToggle",{Text="Auto Harvest (Ores+Árvores+Arbustos)",Default=false,Callback=function(v) State.AutoHarvest=v end})
 UI.slider(FarmLeft,"AutoHarvestRange",{Text="Raio busca",Default=250,Min=8,Max=1000,Rounding=0,Suffix=" studs",Callback=function(v) State.AutoHarvestRange=v end})
-UI.slider(FarmLeft,"AutoHarvestReclick",{Text="Intervalo retry",Default=1.0,Min=0.3,Max=10,Rounding=1,Suffix="s",Callback=function(v) State.AutoHarvestReclick=v end})
+UI.slider(FarmLeft,"AutoHarvestReclick",{Text="Cooldown por nó",Default=1.0,Min=0.3,Max=10,Rounding=1,Suffix="s",Callback=function(v) State.AutoHarvestReclick=v end})
 UI.input(FarmLeft,"HarvestFilter",{Text="Filtrar nome (vazio=todos)",Default="",Callback=function(v) State.HarvestFilter=v end})
 
 local FarmRight = Tabs.Farm:AddRightGroupbox("Debug")
 UI.button(FarmRight,"Scan NodeTypes + Trees/Bushes",function()
-    print("===== SCAN NODES v17 =====")
+    print("===== SCAN NODES v18 =====")
     local list = getNodeList()
     local counts = {}
     for _, o in ipairs(list) do
@@ -319,167 +360,176 @@ UI.button(FarmRight,"Scan NodeTypes + Trees/Bushes",function()
     print("Total:", #list)
     notify("Scan", #list.." nodes (F9).", 4)
 end)
-UI.button(FarmRight,"TEST click at node screen pos",function()
-    local root=getRoot(); if not root then return notify("Test","Sem root",3) end
-    local node, d = findNearestNode(500)
-    if not node then return notify("Test","Nenhum nó",3) end
-    print("===== TEST CLICK v17 =====")
-    print("Node:", node:GetFullName(), "Class:", classifyNode(node), "Dist:", d)
-    -- Teleport facing
-    local pos = getNodePos(node)
-    if pos then
-        local char = getChar()
-        if char and char.PivotTo then
-            local flatDir = Vector3.new(root.Position.X-pos.X, 0, root.Position.Z-pos.Z)
-            local unit = flatDir.Magnitude>0.1 and flatDir.Unit or Vector3.new(1,0,0)
-            local telePos = pos + unit*5 + Vector3.new(0,2,0)
-            pcall(function() char:PivotTo(CFrame.lookAt(telePos, pos)) end)
-        end
-        task.wait(0.25)
-        local cam = getCam()
-        if cam then pcall(function() cam.CFrame = CFrame.new(cam.CFrame.Position, pos) end) end
-        task.wait(0.15)
-        -- Click at node screen pos
-        if cam then
-            local sp, on = cam:WorldToScreenPoint(pos)
-            print("Screen pos:", sp.X, sp.Y, "onScreen:", on)
-            if on then
-                VIM:SendMouseButtonEvent(sp.X, sp.Y, 0, true, game, 1)
-                task.wait(0.05)
-                VIM:SendMouseButtonEvent(sp.X, sp.Y, 0, false, game, 1)
-                print("Clicked at screen pos")
-            end
-        end
-        task.wait(0.4)
-        print("IsHarvesting after click:", isHarvesting())
-        -- Fallback: fireproximityprompt
-        local pr = node:FindFirstChildWhichIsA("ProximityPrompt", true)
-        print("ProximityPrompt:", pr and pr:GetFullName() or "NENHUM")
-        if pr then
-            pcall(function() fireproximityprompt(pr) end)
-            task.wait(0.4)
-            print("IsHarvesting after prompt:", isHarvesting())
-        end
-        -- Fallback: IS.Replicate
-        if okIS and IService and type(IService.Replicate)=="function" then
-            pcall(function() IService.Replicate(node) end)
-            task.wait(0.4)
-            print("IsHarvesting after Replicate:", isHarvesting())
-        end
-        -- Spam click durante minigame se session started
-        if isHarvesting() then
-            print("Session ACTIVE - spam clicking...")
-            for i=1,8 do
-                VIM:SendMouseButtonEvent(500, 500, 0, true, game, 1)
-                task.wait(0.03)
-                VIM:SendMouseButtonEvent(500, 500, 0, false, game, 1)
-                task.wait(0.1)
-            end
-            print("IsHarvesting after spam:", isHarvesting(), "HP:", node:GetAttribute("Health"))
-        end
+UI.button(FarmRight,"Testar interação do nó mais próximo",function()
+    local node, dist = findNearestNode(500)
+    if not node then return notify("Teste","Nenhum nó encontrado.",3) end
+    if not okIS or not IService or type(IService.Interact) ~= "function" then
+        return notify("Teste","InteractionService indisponível.",3)
     end
-    notify("Test","Console F9.",5)
+    local ok, err = pcall(function() IService.Interact(node) end)
+    if ok then
+        notify("Teste",string.format("Interação solicitada: %s (%.1f studs).",node.Name,dist or -1),4)
+    else
+        notify("Teste","Falha: "..tostring(err),4)
+    end
 end)
 
--- HARVEST LOOP (sem auto-equip, sem hotbar)
-local lastTriggerAt = 0
-local lastLog = 0
-spawnT(function()
-    while true do
-        if not State.AutoHarvest then task.wait(1); continue end
-        local root, hum = getRoot(), getHum()
-        if not root or not hum or hum.Health<=0 then task.wait(0.3); continue end
+-- AUTO HARVEST v21
+-- Usa o callback real registrado pelo HarvestClient em InteractionService.
+-- O HarvestClient cuida da aproximação (MoveTo), da replicação e do ciclo de golpes.
+local activeHarvestNode = nil
+local activeHarvestStartedAt = 0
+local lastHarvestLog = 0
 
-        -- Se já coletando: spam click para timing
-        if isHarvesting() then
-            VIM:SendMouseButtonEvent(500, 500, 0, true, game, 1)
-            task.wait(0.04)
-            VIM:SendMouseButtonEvent(500, 500, 0, false, game, 1)
-            task.wait(0.12)
+local function getNodeHealth(node)
+    if not node or not node.Parent then return 0 end
+    local h = node:GetAttribute("Health")
+    if type(h) == "number" then return h end
+    local hp = node:FindFirstChild("Health")
+    if hp and (hp:IsA("NumberValue") or hp:IsA("IntValue")) then
+        return hp.Value
+    end
+    return nil
+end
+
+spawnT(function()
+    while Runtime.Running do
+        if not State.AutoHarvest then
+            activeHarvestNode = nil
+            task.wait(0.75)
             continue
         end
 
+        local root, hum = getRoot(), getHum()
+        if not root or not hum or hum.Health <= 0 then
+            activeHarvestNode = nil
+            task.wait(0.35)
+            continue
+        end
+
+        -- A sessão de coleta já está sendo conduzida pelo próprio HarvestClient.
+        -- Não envie cliques artificiais: os golpes são automáticos no runSwings do jogo.
+        if isHarvesting() then
+            task.wait(0.25)
+            continue
+        end
+
+        -- Se um nó foi acionado, dê tempo ao HarvestClient para se aproximar e iniciar.
+        if activeHarvestNode then
+            local node = activeHarvestNode
+            local age = os.clock() - activeHarvestStartedAt
+            local hp = getNodeHealth(node)
+            if not node.Parent or hp == 0 then
+                activeHarvestNode = nil
+            elseif age < 18 then
+                task.wait(0.25)
+                continue
+            else
+                -- Timeout: libera o próximo alvo e aplica cooldown para não travar no mesmo.
+                harvestCooldown[node] = os.clock() + math.max(State.AutoHarvestReclick, 8)
+                activeHarvestNode = nil
+            end
+        end
+
         local node, dist = findNearestNode(State.AutoHarvestRange)
-        if not node or not node.Parent then task.wait(0.5); continue end
-        local pos = getNodePos(node); if not pos then task.wait(0.5); continue end
-
-        -- Teleport face-para-nó
-        local char = getChar()
-        if char and char.PivotTo then
-            local flatDir = Vector3.new(root.Position.X-pos.X, 0, root.Position.Z-pos.Z)
-            local unit = flatDir.Magnitude>0.1 and flatDir.Unit or Vector3.new(1,0,0)
-            local telePos = pos + unit*5 + Vector3.new(0,2,0)
-            pcall(function() char:PivotTo(CFrame.lookAt(telePos, pos)) end)
+        if not node or not node.Parent then
+            task.wait(0.45)
+            continue
         end
 
-        if os.clock()-lastTriggerAt < State.AutoHarvestReclick then task.wait(0.15); continue end
-        lastTriggerAt = os.clock()
+        local now = os.clock()
+        if harvestCooldown[node] and harvestCooldown[node] > now then
+            task.wait(0.2)
+            continue
+        end
 
-        -- Face cam
-        local cam = getCam()
-        if cam then pcall(function() cam.CFrame = CFrame.new(cam.CFrame.Position, pos) end) end
-        task.wait(0.15)
-
-        -- TRIGGER 1: click at screen pos do nó
-        local clicked = false
-        if cam then
-            local sp, on = cam:WorldToScreenPoint(pos)
-            if on then
-                VIM:SendMouseButtonEvent(sp.X, sp.Y, 0, true, game, 1)
-                task.wait(0.05)
-                VIM:SendMouseButtonEvent(sp.X, sp.Y, 0, false, game, 1)
-                clicked = true
+        -- InteractionService.Interact executa o OnInteract registrado pelo HarvestClient.
+        -- Se estiver longe, esse callback inicia approachNode; ao chegar, o próprio jogo
+        -- chama InteractionService.Replicate(node).
+        local hasInteraction = CS:HasTag(node, "Interaction")
+            and type(node:GetAttribute("Interaction")) == "string"
+        if not hasInteraction or not okIS or not IService
+            or type(IService.Interact) ~= "function" then
+            harvestCooldown[node] = now + 10
+            if now - lastHarvestLog > 4 then
+                lastHarvestLog = now
+                warn("[Harvest v21] Nó sem Interaction/tag ou InteractionService indisponível:",
+                    node:GetFullName())
             end
+            task.wait(0.25)
+            continue
         end
-        task.wait(0.3)
 
-        -- TRIGGER 2: ProximityPrompt (se existir)
-        if not isHarvesting() then
-            local pr = node:FindFirstChildWhichIsA("ProximityPrompt", true)
-            if pr then
-                pcall(function() fireproximityprompt(pr) end)
-                task.wait(0.3)
+        local ok, err = pcall(function()
+            IService.Interact(node)
+        end)
+
+        if ok then
+            activeHarvestNode = node
+            activeHarvestStartedAt = os.clock()
+            if now - lastHarvestLog > 3 then
+                lastHarvestLog = now
+                print(string.format("[Harvest v21] Interação solicitada: %s | %.1f studs",
+                    node.Name, dist or -1))
             end
+        else
+            harvestCooldown[node] = now + 8
+            warn("[Harvest v21] InteractionService.Interact falhou:", tostring(err))
         end
 
-        -- TRIGGER 3: IS.Replicate
-        if not isHarvesting() and okIS and IService and type(IService.Replicate)=="function" then
-            pcall(function() IService.Replicate(node) end)
-            task.wait(0.3)
-        end
-
-        if os.clock()-lastLog > 3 then
-            lastLog = os.clock()
-            local tool = getChar() and getChar():FindFirstChildOfClass("Tool")
-            print(string.format("[Harvest] %s (%s) dist=%.1f clicked=%s harvest=%s eq=%s",
-                node.Name, classifyNode(node), dist, tostring(clicked),
-                tostring(isHarvesting()), tool and tool.Name or "NONE"))
-        end
-        task.wait(0.15)
+        task.wait(0.35)
     end
 end)
 
 -- Target finders
 local function getNearbyMobs(maxDist)
-    local list, seen = {}, {}
-    local root=getRoot(); if not root then return list end
-    local function addModel(m, inst)
-        if not m or not m.Parent or seen[m] then return end
-        for _,p in ipairs(Players:GetPlayers()) do if p.Character==m then return end end
-        local pos=getNodePos(m); if not pos then return end
-        local d=flatDist(pos, root.Position)
-        if d<=(maxDist or math.huge) then
-            seen[m]=true; list[#list+1]={model=m, instance=inst or m, pos=pos, dist=d}
+    local list = {}
+    local root = getRoot()
+    if not root or not okMob or not MobClient
+        or type(MobClient.GetAll) ~= "function" then
+        return list
+    end
+
+    -- MobClient.GetAll() maps the replicated mob Instance -> MobClient record.
+    -- record.Model is the rendered model; record.Instance is the identity used by combat.
+    local ok, all = pcall(function()
+        return MobClient.GetAll()
+    end)
+    if not ok or type(all) ~= "table" then
+        return list
+    end
+
+    local seen = {}
+    for mobInstance, record in pairs(all) do
+        if type(record) == "table" then
+            local model = record.Model
+            local identity = record.Instance or mobInstance
+            if model and model.Parent and identity and identity.Parent and not seen[identity] then
+                local pos
+                local okPivot, pivot = pcall(function() return model:GetPivot() end)
+                if okPivot then pos = pivot.Position end
+
+                if pos then
+                    local delta = pos - root.Position
+                    local dist = Vector3.new(delta.X, 0, delta.Z).Magnitude
+                    if dist <= (maxDist or math.huge) then
+                        seen[identity] = true
+                        list[#list + 1] = {
+                            model = model,
+                            instance = identity,
+                            record = record,
+                            pos = pos,
+                            dist = dist,
+                            root = record.RootPart or record.Root,
+                            modelSize = record.ModelSize,
+                        }
+                    end
+                end
+            end
         end
     end
-    if okMob and MobClient then
-        local ok, all = pcall(MobClient.GetAll)
-        if ok and type(all)=="table" then for _,data in pairs(all) do if data.Model and data.Instance then addModel(data.Model, data.Instance) end end end
-    end
-    for _,d in ipairs(WS:GetDescendants()) do
-        if d:IsA("Model") and d:FindFirstChildOfClass("Humanoid") then addModel(d, d) end
-    end
-    table.sort(list, function(a,b) return a.dist<b.dist end)
+
+    table.sort(list, function(a, b) return a.dist < b.dist end)
     return list
 end
 
@@ -503,6 +553,31 @@ local function getNearbyPlayers(maxDist, teamCheck)
     return list
 end
 
+
+local okHitTolerance, MeleeHitTolerance = pcall(Sonar, "MeleeHitTolerance")
+
+local function isMobWithinMeleeWindow(target, reach)
+    local root = getRoot()
+    if not root or not target or not target.pos then return false end
+    if (target.dist or math.huge) > (reach or 0) then return false end
+
+    -- Match the game's horizontal reach/facing tolerance when the module is available.
+    if okHitTolerance and MeleeHitTolerance
+        and type(MeleeHitTolerance.IsWithinSwing) == "function" then
+        local ok, allowed = pcall(function()
+            return MeleeHitTolerance.IsWithinSwing(
+                root,
+                target.pos,
+                reach,
+                target.modelSize,
+                target.root and target.root.AssemblyLinearVelocity or Vector3.zero
+            )
+        end)
+        if ok then return allowed == true end
+    end
+    return true
+end
+
 -- COMBAT
 local CombatLeft = Tabs.Combat:AddLeftGroupbox("Auto Melee / Kill Aura")
 UI.dropdown(CombatLeft,"MeleeKind",{Text="Kind Melee",Values={"Punch","Sword","Axe","Spear","Greatsword","Dagger"},Default="Punch",Callback=function(v) State.MeleeKind=v end})
@@ -510,20 +585,36 @@ UI.toggle(CombatLeft,"AutoMeleeToggle",{Text="Auto Melee (mobs)",Default=false,C
 UI.toggle(CombatLeft,"MeleeApproachToggle",{Text="Andar até mob",Default=true,Callback=function(v) State.MeleeApproach=v end})
 UI.slider(CombatLeft,"MeleeRange",{Text="Raio Melee",Default=500,Min=20,Max=2000,Rounding=0,Suffix=" studs",Callback=function(v) State.MeleeRange=v end})
 UI.slider(CombatLeft,"MeleeWeaponReach",{Text="Alcance Melee",Default=8,Min=4,Max=30,Rounding=0,Suffix=" studs",Callback=function(v) State.MeleeWeaponReach=v end})
-UI.toggle(CombatLeft,"KillAuraToggle",{Text="Ativar Kill Aura",Default=false,Callback=function(v) State.KillAura=v end})
-UI.toggle(CombatLeft,"KillAuraTeamCheck",{Text="Ignorar time",Default=true,Callback=function(v) State.KillAuraTeamCheck=v end})
-UI.dropdown(CombatLeft,"KillAuraMode",{
-    Text="Kill Aura Modo",
+local PlayerKABox = Tabs.Combat:AddLeftGroupbox("Kill Aura - Jogadores")
+UI.toggle(PlayerKABox,"KillAuraToggle",{Text="Ativar Kill Aura (Players)",Default=false,Callback=function(v) State.KillAura=v end})
+UI.toggle(PlayerKABox,"KillAuraTeamCheck",{Text="Ignorar time",Default=true,Callback=function(v) State.KillAuraTeamCheck=v end})
+UI.dropdown(PlayerKABox,"KillAuraMode",{
+    Text="Modo para jogadores",
     Values={"Normal","Above","Below","Spin","Orbit","UpDown","Float"},
     Default="Normal",
-    Tooltip="Normal: approach+hit | Outros: teleport-hit+stick+movimento ao redor do alvo",
+    Tooltip="Normal: aproxima e ataca; demais modos: posicionamento e movimento ao redor do alvo",
     Callback=function(v) State.KillAuraMode=v end,
 })
-UI.slider(CombatLeft,"KillAuraFollowDist",{Text="Distância Follow",Default=6,Min=3,Max=20,Rounding=0,Suffix=" studs",Callback=function(v) State.KillAuraFollowDist=v end})
-UI.slider(CombatLeft,"KillAuraRange",{Text="Raio KA",Default=500,Min=20,Max=2000,Rounding=0,Suffix=" studs",Callback=function(v) State.KillAuraRange=v end})
-UI.slider(CombatLeft,"KillAuraReach",{Text="Alcance KA (Normal)",Default=8,Min=4,Max=30,Rounding=0,Suffix=" studs",Callback=function(v) State.KillAuraReach=v end})
-UI.slider(CombatLeft,"KillAuraDelay",{Text="Delay Hit",Default=0.15,Min=0.05,Max=0.6,Rounding=2,Suffix="s",Callback=function(v) State.KillAuraDelay=v end})
-UI.slider(CombatLeft,"KillAuraInterval",{Text="Intervalo KA",Default=0.40,Min=0.15,Max=2,Rounding=2,Suffix="s",Callback=function(v) State.KillAuraInterval=v end})
+UI.slider(PlayerKABox,"KillAuraFollowDist",{Text="Distância Follow",Default=6,Min=3,Max=20,Rounding=0,Suffix=" studs",Callback=function(v) State.KillAuraFollowDist=v end})
+UI.slider(PlayerKABox,"KillAuraRange",{Text="Raio jogadores",Default=500,Min=20,Max=2000,Rounding=0,Suffix=" studs",Callback=function(v) State.KillAuraRange=v end})
+UI.slider(PlayerKABox,"KillAuraReach",{Text="Alcance Normal",Default=8,Min=4,Max=30,Rounding=0,Suffix=" studs",Callback=function(v) State.KillAuraReach=v end})
+UI.slider(PlayerKABox,"KillAuraDelay",{Text="Delay Hit",Default=0.15,Min=0.05,Max=0.6,Rounding=2,Suffix="s",Callback=function(v) State.KillAuraDelay=v end})
+UI.slider(PlayerKABox,"KillAuraInterval",{Text="Intervalo",Default=0.40,Min=0.15,Max=2,Rounding=2,Suffix="s",Callback=function(v) State.KillAuraInterval=v end})
+
+local MobKABox = Tabs.Combat:AddRightGroupbox("Kill Aura - Mobs")
+UI.toggle(MobKABox,"KillAuraMobsToggle",{Text="Ativar Kill Aura (Mobs)",Default=false,Callback=function(v) State.KillAuraMobs=v end})
+UI.dropdown(MobKABox,"KillAuraMobMode",{
+    Text="Modo para mobs",
+    Values={"Normal","Above","Below","Spin","Orbit","UpDown","Float"},
+    Default="Normal",
+    Tooltip="Usa os mesmos modos de movimentação da Kill Aura de jogadores, mas mira entidades/mobs.",
+    Callback=function(v) State.KillAuraMobMode=v end,
+})
+UI.slider(MobKABox,"KillAuraMobFollowDist",{Text="Distância Follow",Default=6,Min=3,Max=20,Rounding=0,Suffix=" studs",Callback=function(v) State.KillAuraMobFollowDist=v end})
+UI.slider(MobKABox,"KillAuraMobRange",{Text="Raio de busca",Default=500,Min=20,Max=2000,Rounding=0,Suffix=" studs",Callback=function(v) State.KillAuraMobRange=v end})
+UI.slider(MobKABox,"KillAuraMobReach",{Text="Alcance Normal",Default=8,Min=4,Max=30,Rounding=0,Suffix=" studs",Callback=function(v) State.KillAuraMobReach=v end})
+UI.slider(MobKABox,"KillAuraMobDelay",{Text="Delay Hit",Default=0.15,Min=0.05,Max=0.6,Rounding=2,Suffix="s",Callback=function(v) State.KillAuraMobDelay=v end})
+UI.slider(MobKABox,"KillAuraMobInterval",{Text="Intervalo",Default=0.40,Min=0.15,Max=2,Rounding=2,Suffix="s",Callback=function(v) State.KillAuraMobInterval=v end})
 
 local CombatRight = Tabs.Combat:AddRightGroupbox("Aimbot")
 local aimHeld = false
@@ -538,8 +629,9 @@ local aimBound, aimStep = false, nil
 UI.toggle(CombatRight,"AimbotToggle",{Text="Ativar Aimbot (master)",Default=false,Callback=function(v)
     State.Aimbot=v
     if v and not aimBound then
-        local ok=pcall(function() RunS:BindToRenderStep("FatedAimbot", Enum.RenderPriority.Camera.Value+1, aimStep) end)
+        local ok, err=pcall(function() RunS:BindToRenderStep("FatedAimbot", Enum.RenderPriority.Camera.Value+1, aimStep) end)
         aimBound=ok
+        if not ok then warn("[Aimbot] BindToRenderStep falhou:", tostring(err)) end
     elseif not v and aimBound then
         pcall(function() RunS:UnbindFromRenderStep("FatedAimbot") end); aimBound=false
     end
@@ -554,22 +646,25 @@ UI.toggle(CombatRight,"AimbotWallCheck",{Text="Wall check",Default=true,Callback
 local rp = RaycastParams.new(); rp.FilterType=Enum.RaycastFilterType.Exclude
 local function closestPlayer()
     local cam=getCam(); if not cam then return nil end
-    local mouse=UIS:GetMouseLocation(); local best, bestD = nil, State.AimbotFOV
+    local inset = GuiService:GetGuiInset()
+    local mouse = UIS:GetMouseLocation() - Vector2.new(inset.X, inset.Y)
+    local best, bestD = nil, State.AimbotFOV
     for _,p in ipairs(Players:GetPlayers()) do
         if p==LP then continue end
         if State.AimbotTeamCheck and isSameTeam(p) then continue end
         local ch=p.Character; local part=ch and ch:FindFirstChild(State.AimbotPart)
         if part then
-            local pos, on = cam:WorldToScreenPoint(part.Position)
+            local pos, on = cam:WorldToViewportPoint(part.Position)
             if on then
                 local d=(Vector2.new(pos.X,pos.Y)-mouse).Magnitude
                 if d<bestD then
                     local ok=true
                     if State.AimbotWallCheck then
                         rp.FilterDescendantsInstances={LP.Character}
-                        local dir=part.Position-cam.CFrame.Position
+                        local origin=cam.CFrame.Position
+                        local dir=part.Position-origin
                         if dir.Magnitude>0 then
-                            local res=WS:Raycast(cam.CFrame.Position, dir.Unit*dir.Magnitude, rp)
+                            local res=WS:Raycast(origin, dir, rp)
                             if res and not res.Instance:IsDescendantOf(ch) then ok=false end
                         end
                     end
@@ -592,7 +687,7 @@ end
 -- AUTO MELEE (mobs) - igual v16
 spawnT(function()
     local last=0
-    while true do
+    while Runtime.Running do
         if not State.AutoMelee then task.wait(1); continue end
         local hum, root = getHum(), getRoot()
         if not hum or not root or hum.Health<=0 then task.wait(0.5); continue end
@@ -600,7 +695,7 @@ spawnT(function()
         local mobs=getNearbyMobs(State.MeleeRange)
         if #mobs>0 then
             local inR, far = {}, {}
-            for _,m in ipairs(mobs) do if m.dist<=State.MeleeWeaponReach then inR[#inR+1]=m else far[#far+1]=m end end
+            for _,m in ipairs(mobs) do if isMobWithinMeleeWindow(m, State.MeleeWeaponReach) then inR[#inR+1]=m else far[#far+1]=m end end
             if #inR>0 then
                 last=os.clock()
                 local hits={} for i,m in ipairs(inR) do if i>4 then break end hits[#hits+1]=m.instance end
@@ -620,7 +715,7 @@ end)
 -- KILL AURA NORMAL
 spawnT(function()
     local last=0
-    while true do
+    while Runtime.Running do
         if not State.KillAura or State.KillAuraMode ~= "Normal" then task.wait(0.3); continue end
         local hum, root = getHum(), getRoot()
         if not hum or not root or hum.Health<=0 then task.wait(0.3); continue end
@@ -669,19 +764,44 @@ end
 
 spawnT(function()
     local lastHit = 0
-    while true do
-        if not State.KillAura or State.KillAuraMode == "Normal" then task.wait(0.3); continue end
+    local floatMover, floatRoot
+    local function clearFloat()
+        if floatMover then pcall(function() floatMover:Destroy() end) end
+        floatMover, floatRoot = nil, nil
+    end
+    while Runtime.Running do
+        if not State.KillAura or State.KillAuraMode == "Normal" then clearFloat(); task.wait(0.3); continue end
         local hum, root = getHum(), getRoot()
-        if not hum or not root or hum.Health<=0 then task.wait(0.3); continue end
+        if not hum or not root or hum.Health<=0 then clearFloat(); task.wait(0.3); continue end
         local plist=getNearbyPlayers(State.KillAuraRange, State.KillAuraTeamCheck)
-        if #plist==0 then task.wait(0.1); continue end
+        if #plist==0 then clearFloat(); task.wait(0.1); continue end
         local tgt=plist[1]
-        if not tgt or not tgt.hrp or not tgt.hrp.Parent then task.wait(0.1); continue end
+        if not tgt or not tgt.hrp or not tgt.hrp.Parent then clearFloat(); task.wait(0.1); continue end
 
         local char = getChar()
         if char and char.PivotTo then
             local newPos = computeEnhancedPos(tgt.pos, State.KillAuraMode, State.KillAuraFollowDist)
             pcall(function() char:PivotTo(CFrame.lookAt(newPos, tgt.pos)) end)
+            -- Float precisa neutralizar a gravidade entre os teleports; só PivotTo
+            -- faz o personagem cair novamente e aparentar ficar no chão.
+            if State.KillAuraMode == "Float" and root and root:IsA("BasePart") then
+                if floatRoot ~= root or not floatMover or not floatMover.Parent then
+                    clearFloat()
+                    floatRoot = root
+                    floatMover = Instance.new("BodyVelocity")
+                    floatMover.Name = "FatedFloatHold"
+                    floatMover.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+                    floatMover.P = 1e5
+                    floatMover.Velocity = Vector3.zero
+                    floatMover.Parent = root
+                end
+                floatMover.Velocity = Vector3.zero
+                root.AssemblyAngularVelocity = Vector3.zero
+            else
+                clearFloat()
+            end
+        else
+            clearFloat()
         end
 
         if os.clock()-lastHit >= State.KillAuraInterval then
@@ -694,9 +814,99 @@ spawnT(function()
         end
         task.wait(0.05)
     end
+    clearFloat()
+end)
+
+-- KILL AURA MOBS: configuração e ciclo independentes da Kill Aura de jogadores.
+spawnT(function()
+    local lastHit = 0
+    local floatMover, floatRoot
+    local function clearMobFloat()
+        if floatMover then pcall(function() floatMover:Destroy() end) end
+        floatMover, floatRoot = nil, nil
+    end
+
+    while Runtime.Running do
+        if not State.KillAuraMobs then
+            clearMobFloat()
+            task.wait(0.25)
+            continue
+        end
+
+        local hum, root = getHum(), getRoot()
+        if not hum or not root or hum.Health <= 0 then
+            clearMobFloat()
+            task.wait(0.3)
+            continue
+        end
+
+        local mobs = getNearbyMobs(State.KillAuraMobRange)
+        local tgt = mobs[1]
+        if not tgt or not tgt.model or not tgt.model.Parent then
+            clearMobFloat()
+            task.wait(0.15)
+            continue
+        end
+
+        if State.KillAuraMobMode == "Normal" then
+            clearMobFloat()
+            if isMobWithinMeleeWindow(tgt, State.KillAuraMobReach) then
+                if os.clock() - lastHit >= State.KillAuraMobInterval then
+                    lastHit = os.clock()
+                    pcall(function()
+                        MeleeStrikeRemote:FireServer("Start", State.MeleeKind, nil)
+                        task.wait(State.KillAuraMobDelay)
+                        MeleeStrikeRemote:FireServer("Hit", {tgt.instance})
+                    end)
+                end
+            else
+                pcall(function() hum:MoveTo(tgt.pos) end)
+            end
+        else
+            local char = getChar()
+            if char and char.PivotTo then
+                local newPos = computeEnhancedPos(tgt.pos, State.KillAuraMobMode, State.KillAuraMobFollowDist)
+                pcall(function() char:PivotTo(CFrame.lookAt(newPos, tgt.pos)) end)
+
+                if State.KillAuraMobMode == "Float" and root:IsA("BasePart") then
+                    if floatRoot ~= root or not floatMover or not floatMover.Parent then
+                        clearMobFloat()
+                        floatRoot = root
+                        floatMover = Instance.new("BodyVelocity")
+                        floatMover.Name = "FatedMobFloatHold"
+                        floatMover.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+                        floatMover.P = 1e5
+                        floatMover.Velocity = Vector3.zero
+                        floatMover.Parent = root
+                    end
+                    floatMover.Velocity = Vector3.zero
+                    root.AssemblyAngularVelocity = Vector3.zero
+                else
+                    clearMobFloat()
+                end
+            else
+                clearMobFloat()
+            end
+
+            if isMobWithinMeleeWindow(tgt, State.KillAuraMobReach)
+                and os.clock() - lastHit >= State.KillAuraMobInterval then
+                lastHit = os.clock()
+                pcall(function()
+                    MeleeStrikeRemote:FireServer("Start", State.MeleeKind, nil)
+                    task.wait(State.KillAuraMobDelay)
+                    MeleeStrikeRemote:FireServer("Hit", {tgt.instance})
+                end)
+            end
+        end
+        task.wait(0.08)
+    end
+
+    clearMobFloat()
 end)
 
 -- ESP
+local Entries = {}
+local relESP
 local ESPLeft = Tabs.ESP:AddLeftGroupbox("Players / Mobs / Global")
 UI.toggle(ESPLeft,"ESPPlayers",{Text="ESP Jogadores",Default=false,Callback=function(v) State.ESPPlayers=v end})
 UI.color(ESPLeft,"ESPPCol",State.ESPPlayersColor,"Cor Players",function(c) State.ESPPlayersColor=c end)
@@ -706,7 +916,14 @@ UI.slider(ESPLeft,"ESPMaxDist",{Text="Distância máx",Default=5000,Min=50,Max=2
 UI.toggle(ESPLeft,"ESPSName",{Text="Nome",Default=true,Callback=function(v) State.ESPShowName=v end})
 UI.toggle(ESPLeft,"ESPSDist",{Text="Distância",Default=true,Callback=function(v) State.ESPShowDistance=v end})
 UI.toggle(ESPLeft,"ESPSHealth",{Text="Vida",Default=true,Callback=function(v) State.ESPShowHealth=v end})
-UI.button(ESPLeft,"Limpar ESP",function() for t in pairs(Entries or {}) do relESP(t) end notify("ESP","Limpo.",2) end)
+UI.button(ESPLeft,"Limpar ESP",function()
+    if relESP then
+        local targets = {}
+        for target in pairs(Entries) do targets[#targets+1] = target end
+        for _, target in ipairs(targets) do relESP(target) end
+    end
+    notify("ESP","Limpo.",2)
+end)
 
 local ESPRight = Tabs.ESP:AddRightGroupbox("Recursos / Custom")
 UI.toggle(ESPRight,"ESPNodes",{Text="ESP Recursos (Ores+Árvores+Arbustos)",Default=false,Callback=function(v) State.ESPNodes=v end})
@@ -721,8 +938,8 @@ end})
 UI.color(ESPRight,"ESPCCol",State.ESPCustomColor,"Cor Custom",function(c) State.ESPCustomColor=c end)
 
 local ESPFolder = Instance.new("Folder"); ESPFolder.Name="FatedRealms_ESP"; ESPFolder.Parent=WS
-local Pool = {hl={}, bb={}}; local Entries = {}; local POOL_MAX=100
-function relESP(t)
+local Pool = {hl={}, bb={}}; local POOL_MAX=100
+relESP = function(t)
     local e=Entries[t]; if e then
         if e.hl then e.hl.Adornee=nil; e.hl.Enabled=false; if #Pool.hl<POOL_MAX then Pool.hl[#Pool.hl+1]=e.hl else e.hl:Destroy() end end
         if e.bb then e.bb.Adornee=nil; e.bb.Enabled=false; if #Pool.bb<POOL_MAX then Pool.bb[#Pool.bb+1]=e.bb else e.bb:Destroy() end end
@@ -731,6 +948,8 @@ function relESP(t)
 end
 local function setESP(t, color, textCol, txt, showTxt)
     local e=Entries[t]
+    local adornee = getAdornee(t)
+    if not adornee then return end
     if not e then
         local hl=table.remove(Pool.hl) or Instance.new("Highlight")
         hl.FillTransparency=0.7; hl.OutlineTransparency=0; hl.DepthMode=Enum.HighlightDepthMode.AlwaysOnTop; hl.Parent=ESPFolder
@@ -740,11 +959,13 @@ local function setESP(t, color, textCol, txt, showTxt)
         bb.Size=UDim2.new(0,200,0,40); bb.StudsOffset=Vector3.new(0,4,0); bb.AlwaysOnTop=true; bb.Parent=ESPFolder
         local lbl=bb:FindFirstChildWhichIsA("TextLabel") or Instance.new("TextLabel")
         lbl.Size=UDim2.new(1,0,1,0); lbl.BackgroundTransparency=1; lbl.TextStrokeTransparency=0.5; lbl.Font=Enum.Font.SourceSansBold; lbl.TextSize=14; lbl.Parent=bb
-        bb.Adornee = getAdornee(t) or t; bb.Enabled=showTxt
+        bb.Adornee = adornee; bb.Enabled=showTxt
         lbl.TextColor3=textCol; lbl.Text=txt
         Entries[t]={hl=hl, bb=bb, lbl=lbl}
     else
+        e.hl.Adornee = t:IsA("Model") and t or adornee
         e.hl.FillColor=color; e.hl.OutlineColor=color; e.hl.Enabled=true
+        e.bb.Adornee = adornee
         e.bb.Enabled=showTxt; e.lbl.TextColor3=textCol; e.lbl.Text=txt
     end
 end
@@ -757,10 +978,10 @@ local function mkText(name, dist, hp)
 end
 
 spawnT(function()
-    while true do
+    while Runtime.Running do
         local any = State.ESPPlayers or State.ESPMobs or State.ESPNodes or State.ESPCustom
         if not any then for t in pairs(Entries) do relESP(t) end task.wait(1); continue end
-        local root=getRoot(); if not root then task.wait(0.4); continue end
+        local root=getRoot(); if not root or not root.Parent then task.wait(0.4); continue end
         local myPos=root.Position; local seen={}
         local showTxt = State.ESPShowName or State.ESPShowDistance or State.ESPShowHealth
         local maxD = State.ESPMaxDistance
@@ -868,7 +1089,7 @@ UI.toggle(UtBox,"AntiAFKToggle",{Text="Anti-AFK",Default=true,Callback=function(
 
 spawnT(function()
     local unavail={}; local last=0; local lastR=os.clock()
-    while true do
+    while Runtime.Running do
         if not State.AutoSkillBuy then unavail={}; task.wait(1); continue end
         if not okSkill or not SkillService then task.wait(1); continue end
         if os.clock()-last<State.SkillBuyDelay then task.wait(0.05); continue end
@@ -894,4 +1115,4 @@ pcall(function() ThemeManager:ApplyToTab(Tabs.UI) end)
 pcall(function() SaveManager:BuildConfigSection(Tabs.UI) end)
 pcall(function() SaveManager:LoadAutoloadConfig() end)
 
-notify("Fated Realms v17", "KillAura: Normal/Above/Below/Spin/Orbit/UpDown/Float. Trees via MapHittables. Harvest: click screen-pos.", 7)
+notify("Fated Realms v21", "Kill Aura separada para jogadores e mobs; modos Normal/Above/Below/Spin/Orbit/UpDown/Float.", 7)
