@@ -1,9 +1,10 @@
 -- ============================================================
--- Fated Realms Helper v21
--- Fix: Auto Harvest volta ao estilo v17 (coleta funciona) +
---      avança pro próximo nó após coleta (era o bug da v17) +
---      não marca failed por 1 clique (usa timeout 15s) +
---      clique centralizado (não bate na hotbar)
+-- Fated Realms Helper v24
+-- Base: v21 (texto que estava na main) + correções v24
+-- v21: Auto Harvest estilo v17 + avança pro próximo nó após coleta +
+--      timeout 15s (não marca failed por 1 clique) + clique centralizado
+-- v24: corrige erro de sintaxe no CharacterAdded (pcall sem fechar) que
+--      impedia o script de rodar + botão Limpar ESP fora de escopo
 -- ============================================================
 local repo = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/"
 local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
@@ -11,7 +12,7 @@ local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))
 local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
 ThemeManager:SetLibrary(Library); SaveManager:SetLibrary(Library)
 SaveManager:IgnoreThemeSettings()
-ThemeManager:SetFolder("FatedRealmsV21"); SaveManager:SetFolder("FatedRealmsV21/Game")
+ThemeManager:SetFolder("FatedRealmsV24"); SaveManager:SetFolder("FatedRealmsV24/Game")
 
 if _G.__FatedCleanup then pcall(_G.__FatedCleanup); _G.__FatedCleanup = nil end
 _G.__FatedThreads = {}; _G.__FatedConns = {}
@@ -111,8 +112,14 @@ local CP = {
     ["Marrom"]=Color3.fromRGB(139,69,19),
 }
 
-local CURRENT_VERSION = "v21"
+local CURRENT_VERSION = "v24"
 local CHANGELOG = {
+    { version="v24", date="23/12/2026", sections={
+        { title="Correções", items={
+            "Corrige erro de sintaxe no CharacterAdded (pcall sem fechar) que impedia o script de rodar",
+            "Botão Limpar ESP agora limpa de verdade (Entries e relESP estavam fora de escopo)",
+        }},
+    }},
     { version="v21", date="23/12/2026", sections={
         { title="Correções", items={
             "Auto Harvest volta ao estilo v17 (coleta funciona) + avança pro próximo nó após coleta",
@@ -142,7 +149,7 @@ local CHANGELOG = {
 }
 
 local Window = Library:CreateWindow({
-    Title="Fated Realms Helper v21", Footer="v21 - harvest fix + advance",
+    Title="Fated Realms Helper v24", Footer="v24 - base v21 corrigida",
     ToggleKeybind=Enum.KeyCode.RightControl, Center=true, AutoShow=true, Resizable=true,
 })
 local Tabs = {
@@ -250,7 +257,7 @@ local function applyWS()
 end
 trackC(RunS.Heartbeat:Connect(applyWS))
 pcall(function() RunS:BindToRenderStep("FatedWS", Enum.RenderPriority.Last.Value, applyWS) end)
-trackC(LP.CharacterAdded:Connect(function(ch) task.wait(0.5); local h=ch:FindFirstChildOfClass("Humanoid"); if h and State.WalkSpeed>16 then pcall(function() h.WalkSpeed=State.WalkSpeed) end end end))
+trackC(LP.CharacterAdded:Connect(function(ch) task.wait(0.5); local h=ch:FindFirstChildOfClass("Humanoid"); if h and State.WalkSpeed>16 then pcall(function() h.WalkSpeed=State.WalkSpeed end) end end))
 local afkConn
 local function setupAFK()
     if afkConn then afkConn:Disconnect(); afkConn=nil end
@@ -405,7 +412,7 @@ UI.button(FarmLeft,"Resetar cooldowns de coleta",clearCooldowns)
 
 local FarmRight = Tabs.Farm:AddRightGroupbox("Debug")
 UI.button(FarmRight,"Scan NodeTypes",function()
-    print("===== SCAN NODES v21 =====")
+    print("===== SCAN NODES v24 =====")
     local list = getNodeList()
     local counts = {}
     for _, o in ipairs(list) do
@@ -845,6 +852,8 @@ end)
 -- ============================================================
 -- ESP
 -- ============================================================
+local Entries = {}
+local relESP
 local ESPLeft = Tabs.ESP:AddLeftGroupbox("Players / Mobs / Global")
 UI.toggle(ESPLeft,"ESPPlayers",{Text="ESP Jogadores",Default=false,Callback=function(v) State.ESPPlayers=v end})
 UI.color(ESPLeft,"ESPPCol",State.ESPPlayersColor,"Cor Players",function(c) State.ESPPlayersColor=c end)
@@ -869,8 +878,8 @@ end})
 UI.color(ESPRight,"ESPCCol",State.ESPCustomColor,"Cor Custom",function(c) State.ESPCustomColor=c end)
 
 local ESPFolder = Instance.new("Folder"); ESPFolder.Name="FatedRealms_ESP"; ESPFolder.Parent=WS
-local Pool = {hl={}, bb={}}; local Entries = {}; local POOL_MAX=100
-function relESP(t)
+local Pool = {hl={}, bb={}}; local POOL_MAX=100
+relESP = function(t)
     local e=Entries[t]; if e then
         if e.hl then e.hl.Adornee=nil; e.hl.Enabled=false; if #Pool.hl<POOL_MAX then Pool.hl[#Pool.hl+1]=e.hl else e.hl:Destroy() end end
         if e.bb then e.bb.Adornee=nil; e.bb.Enabled=false; if #Pool.bb<POOL_MAX then Pool.bb[#Pool.bb+1]=e.bb else e.bb:Destroy() end end
@@ -1043,4 +1052,4 @@ pcall(function() ThemeManager:ApplyToTab(Tabs.UI) end)
 pcall(function() SaveManager:BuildConfigSection(Tabs.UI) end)
 pcall(function() SaveManager:LoadAutoloadConfig() end)
 
-notify("Fated Realms v21", "Auto Harvest: coleta e avança pro próximo. Clique centralizado (não troca tool).", 7)
+notify("Fated Realms v24", "Base v21 corrigida: sintaxe do CharacterAdded + botão Limpar ESP. Feature a feature a partir daqui.", 7)
