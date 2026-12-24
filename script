@@ -1,6 +1,20 @@
 -- ============================================================
--- Fated Realms Helper v29
--- Base: v28
+-- Fated Realms Helper v30
+-- Base: v29
+-- v30: Stamina Infinita consertada. O jogo dispara os remotes pelo RemoteProxy,
+--      que chama RemoteInstance["FireServer"](RemoteInstance, ...) direto — é
+--      chamada de função comum, não passa por __namecall, e por isso o hook da
+--      v29 nunca via o SpendStaminaRemote. O gancho agora é no __index do
+--      módulo RemoteProxy: bloqueia SpendStaminaRemote (pulo, escalada, planeio)
+--      e força IsSprinting=false no SetSprintingRemote (o dreno de corrida é
+--      server-side em StaminaService.stepCharacter e só ativa com
+--      IsSprinting && IsMoving no servidor; IsMoving e IsClimbing passam
+--      intactos). O espelho local da escalada (character._climbStamina) é
+--      reancorado na stamina do servidor enquanto o modo está ligado. Ao ligar
+--      o toggle no meio da corrida, SetSprinting(false) derruba o IsSprinting
+--      que já estava ativo no servidor. Fora do alcance do cliente (continuam
+--      valendo): dreno de natação e de voo (atributos lidos no servidor) e o
+--      custo de carga do arco (ChargeAttack chamado dentro do BowService).
 -- v29: nomes por item. O seletor do Auto Coleta e o ESP Recursos mostram o
 --      que o recurso dropa (Harvesting.NodeTypes.DropTable, MapHittables.
 --      DropPools/Drops, LootPools), não o nome interno do recurso. ESP Mobs
@@ -70,6 +84,7 @@ local WaypointRemote = Remotes:WaitForChild("WaypointRemote")
 local DespawnSlotRemote = Remotes:WaitForChild("DespawnSlotRemote")
 local RespawnRemote = Remotes:WaitForChild("RespawnRemote")
 local SpendStaminaRemote = Remotes:WaitForChild("SpendStaminaRemote")
+local SetSprintingRemote = Remotes:WaitForChild("SetSprintingRemote")
 
 local okMob, MobClient = pcall(Sonar, "MobClient")
 local okSkill, SkillService = pcall(Sonar, "SkillService")
@@ -107,21 +122,72 @@ do
     if not HarvestContent then warn("[Harvest] ContentModule Harvesting indisponivel; Kind cai no fallback pelo nome do NodeType") end
 end
 
-if not _G.__FatedStaminaHook then
-    _G.__FatedStaminaHook = true
-    pcall(function()
-        local mt = getrawmetatable(game)
-        local oldNC = mt.__namecall
-        setreadonly(mt, false)
-        mt.__namecall = newcclosure(function(self, ...)
-            local method = getnamecallmethod()
-            if _G.__FatedInfiniteStamina and method == "FireServer" and self == SpendStaminaRemote then
-                return
+-- Stamina infinita (v30): os módulos do jogo disparam remotes pelo RemoteProxy
+-- (RemoteProxy.__index devolve function(_, ...) self.RemoteInstance[arg2](self.RemoteInstance, ...)).
+-- É chamada direta, sem :FireServer — não passa por __namecall, que era o hook da v29
+-- e por isso nunca via o SpendStaminaRemote. O gancho agora é no __index do módulo
+-- RemoteProxy (tabela compartilhada por todos os proxies), com a flag lida a cada uso:
+--   - SpendStaminaRemote: bloqueia (pulo, escalada, planeio saem por SpendStamina)
+--   - SetSprintingRemote: força IsSprinting=false (o dreno de corrida é server-side,
+--     em StaminaService.stepCharacter, e só ativa com IsSprinting && IsMoving no
+--     servidor; IsMoving e IsClimbing passam intactos)
+local okRP, RemoteProxy = pcall(Sonar, "RemoteProxy")
+if not (okRP and type(RemoteProxy) == "table" and type(RemoteProxy.__index) == "function") then
+    warn("[Stamina] RemoteProxy indisponivel; bloqueio de gasto nao instalado")
+elseif not _G.__FatedStaminaProxyHook then
+    _G.__FatedStaminaProxyHook = true
+    local oldProxyIndex = RemoteProxy.__index
+    RemoteProxy.__index = function(self, key)
+        if _G.__FatedInfiniteStamina and key == "FireServer" then
+            local inst = rawget(self, "RemoteInstance")
+            if inst == SpendStaminaRemote then
+                return function() end
             end
-            return oldNC(self, ...)
-        end)
-        setreadonly(mt, true)
-    end)
+            if inst == SetSprintingRemote then
+                return function(_, isSprint, isMoving, isClimbing)
+                    return inst.FireServer(inst, false, isMoving, isClimbing)
+                end
+            end
+        end
+        return oldProxyIndex(self, key)
+    end
+end
+
+-- Escalada: o cliente espelha a stamina em character._climbStamina e só reancora
+-- quando o valor do servidor muda. Com o gasto bloqueado o servidor não muda, então
+-- o espelho local zeraria e o StepClimb derrubaria o personagem. Enquanto o modo
+-- está ligado, o espelho é religado na stamina real do servidor a cada Heartbeat.
+local okPW, PlayerWrapper = pcall(Sonar, "PlayerWrapper")
+if not (okPW and type(PlayerWrapper) == "table" and type(PlayerWrapper.GetClient) == "function") then
+    warn("[Stamina] PlayerWrapper indisponivel; espelho local da escalada nao sera reancorado")
+else
+    trackC(RunS.Heartbeat:Connect(function()
+        if not _G.__FatedInfiniteStamina then return end
+        local okC, client = pcall(function() return PlayerWrapper.GetClient() end)
+        if not okC or not client then return end
+        local okCh, ch = pcall(function() return client:GetCurrentCharacter() end)
+        if not okCh or type(ch) ~= "table" or ch._climbState == nil then return end
+        local st
+        local okD, cd = pcall(function() return client:GetCurrentCharacterData() end)
+        if okD and cd then
+            local okG, v = pcall(function() return cd:Get("Stamina") end)
+            if okG and type(v) == "number" then st = v end
+        end
+        if st and st > 0 then
+            ch._climbStamina = st
+            ch._climbLastStamina = st
+        end
+    end))
+end
+
+-- Referência do StaminaService para o toggle: ao ligar no meio de uma corrida, o
+-- servidor já está com IsSprinting=true e o cliente só reenvia o estado quando a
+-- corrida muda; SetSprinting(false) força o envio imediato (o hook acima entrega
+-- false de novo, com IsMoving/IsClimbing atuais).
+local StaminaSvc = nil
+do
+    local okSS, SS = pcall(Sonar, "StaminaService")
+    if okSS and type(SS) == "table" and type(SS.SetSprinting) == "function" then StaminaSvc = SS end
 end
 
 local State = {
@@ -163,8 +229,19 @@ local CP = {
     ["Marrom"]=Color3.fromRGB(139,69,19),
 }
 
-local CURRENT_VERSION = "v29"
+local CURRENT_VERSION = "v30"
 local CHANGELOG = {
+    { version="v30", date="24/12/2026", sections={
+        { title="Novidades", items={
+            "Stamina Infinita: o gasto é bloqueado no RemoteProxy do jogo, que é por onde SpendStaminaRemote e SetSprintingRemote realmente saem",
+            "Corrida não drena mais stamina: o estado de corrida enviado ao servidor vai como falso, então o dreno de 7.5/s do servidor não ativa (o sprint continua normal no cliente)",
+            "Pulo, escalada e planeio não gastam stamina; o medidor local da escalada é reancorado na stamina do servidor para o personagem não cair no meio da parede",
+            "Limite conhecido: natação, voo e o custo de carga do arco continuam gastando stamina (o servidor aplica esses drenos sem passar por remote que o cliente controle)",
+        }},
+        { title="Correções", items={
+            "Hook de stamina refeito: os módulos do jogo chamam o remote por RemoteInstance[\"FireServer\"](RemoteInstance, ...) (chamada direta, sem namecall), então o hook de __namecall das versões anteriores nunca era acionado",
+        }},
+    }},
     { version="v29", date="24/12/2026", sections={
         { title="Novidades", items={
             "Auto Coleta: a lista de tipos agora classifica pelo que o recurso entrega — ex.: Madeira Comum + Maçã, Minério de Cobre, Fibras + Ervas, Cogumelo — em vez do nome interno do recurso",
@@ -274,7 +351,7 @@ local CHANGELOG = {
 }
 
 local Window = Library:CreateWindow({
-    Title="Fated Realms Helper v29", Footer="v29 - Recursos classificados pelo item dropado (seletor + ESP) e ESP Mobs com o nome real do mob",
+    Title="Fated Realms Helper v30", Footer="v30 - Stamina Infinita via RemoteProxy (bloqueia gasto e esconde a corrida do servidor)",
     ToggleKeybind=Enum.KeyCode.RightControl, Center=true, AutoShow=true, Resizable=true,
 })
 local Tabs = {
@@ -1874,8 +1951,9 @@ local PlBox = Tabs.Player:AddLeftGroupbox("Movimento")
 UI.slider(PlBox,"WalkSpeed",{Text="WalkSpeed",Default=16,Min=16,Max=300,Rounding=0,Callback=function(v) State.WalkSpeed=v; local h=getHum(); if h then pcall(function() h.WalkSpeed=v end) end end})
 UI.button(PlBox,"Reset WalkSpeed",function() State.WalkSpeed=16; local h=getHum(); if h then h.WalkSpeed=16 end end)
 UI.slider(PlBox,"JumpPower",{Text="JumpPower",Default=50,Min=50,Max=500,Rounding=0,Callback=function(v) State.JumpPower=v; local h=getHum(); if h then pcall(function() h.JumpPower=v; h.UseJumpPower=true end) end end})
-UI.toggle(PlBox,"InfiniteStaminaToggle",{Text="Stamina Infinita",Default=false,Tooltip="Hook em SpendStaminaRemote",Callback=function(v)
+UI.toggle(PlBox,"InfiniteStaminaToggle",{Text="Stamina Infinita",Default=false,Tooltip="Sem gasto em pulo, escalada, planeio e corrida (o servidor não vê a corrida)",Callback=function(v)
     State.InfiniteStamina=v; _G.__FatedInfiniteStamina=v
+    if v and StaminaSvc then pcall(function() StaminaSvc.SetSprinting(false) end) end
 end})
 
 local UtBox = Tabs.Util:AddLeftGroupbox("Ações")
@@ -1954,4 +2032,4 @@ pcall(function() ThemeManager:ApplyToGroupbox(UILeft) end)
 pcall(function() SaveManager:BuildConfigSection(Tabs.UI) end)
 pcall(function() SaveManager:LoadAutoloadConfig() end)
 
-notify("Fated Realms v29", "Seletor e ESP Recursos agora mostram o que o recurso dropa; ESP Mobs mostra o nome real do mob (DisplayName).", 8)
+notify("Fated Realms v30", "Stamina Infinita: gasto bloqueado no RemoteProxy e corrida escondida do servidor — teste correr, pular e escalar.", 8)
