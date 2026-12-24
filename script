@@ -1,6 +1,15 @@
 -- ============================================================
--- Fated Realms Helper v27
--- Base: v26
+-- Fated Realms Helper v28
+-- Base: v27
+-- v28: Auto Coleta com seleção de tipos: botão "Verificar recursos perto
+--      de mim" lista os recursos visíveis no raio (nós + MapHittables) e o
+--      operador marca quais tipos coletar. Sem tipo selecionado visível na
+--      área, o loop para e aguarda (sem TP) até um recurso marcado aparecer no
+--      raio. Teleporte com raycast vertical acha o chão real no destino (root
+--      = chão + altura), então não cava mais abaixo do mapa; sliders de
+--      distância do recurso, altura acima do chão e delay de teleporte; se já
+--      está perto do alvo, não teleporta. Aba UI ganha troca da tecla que
+--      abre/fecha o menu.
 -- v27: Auto Coleta estende para MapHittables (árvores, arbustos, arbustos com
 --      frutinhas e forrageiras): árvore quebra com Axe mirado na StrikePart
 --      (StrikeTrunk/Trunk); arbusto/forrageira quebra no punho (Punch) mirando o
@@ -109,7 +118,8 @@ if not _G.__FatedStaminaHook then
 end
 
 local State = {
-    AutoHarvest=false, AutoHarvestRange=250, HarvestSwingDelay=0.46, HarvestFilter="",
+    AutoHarvest=false, AutoHarvestRange=250, HarvestSwingDelay=0.46,
+    HarvestSpotDist=3.4, HarvestGroundHeight=3.0, HarvestTPDelay=0.09, HarvestSelected={},
     AutoMelee=false, MeleeKind="Punch", MeleeRange=500, MeleeWeaponReach=8,
     MeleeDelay=0.15, MeleeInterval=0.40, MeleeApproach=true,
     KillAura=false, KillAuraTarget="Players", KillAuraMode="Normal",
@@ -146,8 +156,24 @@ local CP = {
     ["Marrom"]=Color3.fromRGB(139,69,19),
 }
 
-local CURRENT_VERSION = "v27"
+local CURRENT_VERSION = "v28"
 local CHANGELOG = {
+    { version="v28", date="24/12/2026", sections={
+        { title="Novidades", items={
+            "Auto Coleta: botão Verificar recursos perto de mim lista os tipos de recurso visíveis no raio (nós e MapHittables, com contagem e distância do mais perto) e deixa você marcar quais quer coletar",
+            "Auto Coleta: coleta só os tipos marcados; se nenhum tipo marcado existir na área, o loop para e fica aguardando (sem teleporte) até você chegar perto de um recurso marcado, e então recomeça sozinho",
+            "Auto Coleta: sliders novos de distância do recurso (padrão 3.4 studs), altura acima do chão (padrão 3.0) e delay de teleporte (padrão 0.09s)",
+            "Aba UI: a tecla que abre/fecha o menu pode ser trocada por qualquer tecla (ex.: Y) clicando na caixa de tecla da nova seção Interface",
+        }},
+        { title="Correções", items={
+            "Auto Coleta: teleporte agora acha o chão com raycast vertical no ponto de destino (root = chão + altura) em vez de usar a base do modelo, que às vezes ficava enterrada e jogava o personagem abaixo do mapa",
+            "Auto Coleta: com o ponto no chão certo, o personagem não escorrega mais para longe do nó e o TP não fica repetindo; se já está perto do recurso (distância do recurso + 3.1 studs) nem teleporta",
+            "Auto Coleta: MapHittable que é BasePart única também tem âncora e ponto de golpe resolvidos",
+        }},
+        { title="Removido", items={
+            "Campo Filtrar nome do Auto Coleta (substituído pela seleção de tipos; um filtro salvo podia esconder árvores e arbustos e deixar o loop só em minério)",
+        }},
+    }},
     { version="v27", date="24/12/2026", sections={
         { title="Novidades", items={
             "Auto Coleta agora cobre tudo: minério/pedra (HarvestNodes) + árvores, arbustos, arbustos com frutinhas e forrageiras (MapHittables: cogumelo, cenoura, trigo, areia)",
@@ -227,7 +253,7 @@ local CHANGELOG = {
 }
 
 local Window = Library:CreateWindow({
-    Title="Fated Realms Helper v27", Footer="v27 - Auto Coleta: minério + árvores + arbustos (MapHittables)",
+    Title="Fated Realms Helper v28", Footer="v28 - Auto Coleta: seleção de tipos, TP no chão, distância/altura/delay",
     ToggleKeybind=Enum.KeyCode.RightControl, Center=true, AutoShow=true, Resizable=true,
 })
 local Tabs = {
@@ -289,7 +315,8 @@ function UI.slider(g,id,o) if not g then return nil end local ok,r=pcall(functio
 function UI.button(g,id,cb) if not g then return nil end local ok,r=pcall(function() return g:AddButton(id,cb) end) if ok then return r end warn("[UI]Btn "..id,r) return nil end
 function UI.dropdown(g,id,o) if not g then return nil end local ok,r=pcall(function() return g:AddDropdown(id,o) end) if ok then return r end warn("[UI]Drop "..id,r) return nil end
 function UI.input(g,id,o) if not g then return nil end local ok,r=pcall(function() return g:AddInput(id,o) end) if ok then return r end warn("[UI]Input "..id,r) return nil end
-function UI.label(g,text) if not g then return end pcall(function() if g.AddLabel then g:AddLabel(text) end end) end
+function UI.label(g,text) if not g then return nil end local ok,r=pcall(function() return g:AddLabel(text) end) if not ok then warn("[UI]Label",r) return nil end return r end
+function UI.labelWrap(g,text) if not g then return nil end local ok,r=pcall(function() return g:AddLabel(text, true) end) if not ok then warn("[UI]Label",r) return nil end return r end
 function UI.color(g,id,def,title,cb)
     if not g then return nil end
     local defN="Vermelho"; for n,c in pairs(CP) do if c==def then defN=n; break end end
@@ -315,8 +342,11 @@ UI.label(UpdatesRight, "Versão: " .. CURRENT_VERSION)
 UI.label(UpdatesRight, "Repo: compontocom/My-private-script")
 UI.label(UpdatesRight, " ")
 UI.label(UpdatesRight, "Controles:")
-UI.label(UpdatesRight, "• RightCtrl → abre/fecha menu")
+UI.label(UpdatesRight, "• RightCtrl → abre/fecha menu (troque na aba UI)")
 UI.label(UpdatesRight, "• MB2 (segurar) → Aimbot quando Hold ON")
+
+-- Aba UI: tecla do menu redefinível. Library.ToggleKeybind é lido a cada InputBegan
+-- pelo próprio Obsidian (Input.KeyCode == Library.ToggleKeybind), então basta trocar o valor.
 
 -- WalkSpeed + AntiAFK
 local function applyWS()
@@ -527,6 +557,8 @@ local function isHittableAlive(o)
 end
 -- StrikePart da árvore: nome vem da definição (StrikeTrunk/Trunk); fallback pelos dois nomes.
 local function getHittableStrikePart(o, ht)
+    if not o then return nil end
+    if o:IsA("BasePart") then return o end
     if not isHittableTree(ht) then return nil end
     local def = getHittableDef(ht)
     local want = def and type(def.StrikePart) == "string" and def.StrikePart or nil
@@ -541,6 +573,9 @@ end
 -- Âncora do hittable: XZ da StrikePart (árvore) ou do pivot (arbusto), Y da base mais baixa do model.
 local function getHittableAnchor(o, ht)
     if not o or not o.Parent then return nil end
+    if o:IsA("BasePart") then
+        return Vector3.new(o.Position.X, o.Position.Y - o.Size.Y * 0.5, o.Position.Z)
+    end
     local def = getHittableDef(ht)
     local want = (isHittableTree(ht) and def and type(def.StrikePart) == "string") and def.StrikePart or nil
     local strike, baseY
@@ -575,31 +610,47 @@ local function getHittableAnchorCached(o, ht)
     return a
 end
 
--- Alvo mais próximo entre HarvestNodes (minério/pedra) e MapHittables (árvores/arbustos/forrageiras).
--- Retorna descritor {kind="node"|"hittable", obj=instância, ht=tipo} ou nil, distância.
+-- Chave do tipo de recurso usada na seleção: "node:<NodeType>" ou "hit:<HittableType>".
+local function nodeResourceKey(o)
+    local nt = o:GetAttribute("NodeType")
+    if nt ~= nil and nt ~= "" then return "node:" .. tostring(nt), trNode(nt) end
+    return "node:" .. tostring(o.Name), classifyNode(o)
+end
+local function hittableResourceKey(ht) return "hit:" .. tostring(ht), getHittableName(ht) end
+local function resourceKeyLabel(key)
+    local kind, raw = tostring(key):match("^(%a+):(.+)$")
+    if kind == "node" then return trNode(raw) end
+    if kind == "hit" then
+        local nm = getHittableName(raw)
+        return nm .. (isHittableTree(raw) and " (árvore)" or " (arbusto)")
+    end
+    return tostring(key)
+end
+
+-- Alvo mais próximo entre os tipos MARCADOS (State.HarvestSelected), em HarvestNodes
+-- (minério/pedra) e MapHittables (árvores/arbustos/forrageiras). Sem tipo marcado
+-- no raio retorna nil: o loop entra em espera e não teleporta.
 local function findNearestTarget(maxDist)
+    if next(State.HarvestSelected) == nil then return nil, math.huge end
     local root = getRoot(); if not root then return nil, math.huge end
     local best, bestD = nil, maxDist or math.huge
     local rootPos = root.Position
-    local filt = (State.HarvestFilter and State.HarvestFilter ~= "") and State.HarvestFilter:lower() or nil
-    local function matches(label, hay)
-        if not filt then return true end
-        if label and label:lower():find(filt, 1, true) then return true end
-        return hay ~= nil and hay:lower():find(filt, 1, true) ~= nil
-    end
 
     for _, o in ipairs(getNodeList()) do
         if o.Parent and not isOnCooldown(o) then
-            local hp = o:GetAttribute("Health")
-            if not (type(hp) == "number" and hp <= 0) then
-                local p = getNodePos(o)
-                if p then
-                    local d = flatDist(p, rootPos)
-                    if d < bestD and matches(classifyNode(o), o.Name) then
-                        local anchor = getNodeAnchor(o)
-                        if anchor and not isSpotCooling(anchor) then
-                            bestD = d
-                            best = {kind="node", obj=o}
+            local key = nodeResourceKey(o)
+            if State.HarvestSelected[key] then
+                local hp = o:GetAttribute("Health")
+                if not (type(hp) == "number" and hp <= 0) then
+                    local p = getNodePos(o)
+                    if p then
+                        local d = flatDist(p, rootPos)
+                        if d < bestD then
+                            local anchor = getNodeAnchor(o)
+                            if anchor and not isSpotCooling(anchor) then
+                                bestD = d
+                                best = {kind="node", obj=o, key=key}
+                            end
                         end
                     end
                 end
@@ -611,15 +662,17 @@ local function findNearestTarget(maxDist)
         if not isOnCooldown(o) and isHittableAlive(o) then
             local ht = o:GetAttribute("HittableType")
             if ht then
-                local okP, cf = pcall(function() return o:GetPivot() end)
-                if okP and cf then
-                    local p = cf.Position
-                    local d = flatDist(p, rootPos)
-                    if d < bestD and matches(getHittableName(ht), o.Name .. " " .. ht) then
-                        local anchor = getHittableAnchorCached(o, ht)
-                        if anchor and not isSpotCooling(anchor) then
-                            bestD = d
-                            best = {kind="hittable", obj=o, ht=ht}
+                local key = hittableResourceKey(ht)
+                if State.HarvestSelected[key] then
+                    local okP, cf = pcall(function() return o:GetPivot() end)
+                    if okP and cf then
+                        local d = flatDist(cf.Position, rootPos)
+                        if d < bestD then
+                            local anchor = getHittableAnchorCached(o, ht)
+                            if anchor and not isSpotCooling(anchor) then
+                                bestD = d
+                                best = {kind="hittable", obj=o, ht=ht, key=key}
+                            end
                         end
                     end
                 end
@@ -638,13 +691,19 @@ local function isNodeAlive(node)
     return true
 end
 
--- Ponto de golpe: 3.4 studs na horizontal a partir da base do nó, 3.2 acima dela.
+-- Ponto de golpe: DISTÂNCIA na horizontal a partir da âncora do recurso, na direção
+-- do jogador, e ALTURA do root acima do chão achado por raycast no destino.
+-- O Y nunca sai da base do model (observado: base 4 studs abaixo do chão real, o que
+-- jogava o personagem abaixo do mapa): sai do chão real + altura.
 local HARVEST_SPOT_OFFSET = 3.4
-local HARVEST_SPOT_HEIGHT = 3.2
+local HARVEST_SPOT_HEIGHT = 3.2      -- fallback de Y quando o raycast não acha chão
+local HARVEST_GROUND_HEIGHT = 3.0    -- root acima do chão (medição ao vivo: ~2.55)
+local HARVEST_TP_DELAY = 0.09
+local HARVEST_NEAR_MARGIN = 3.1      -- já perto = distância do recurso + isto (padrão 6.5)
 -- Salto de 24 studs: PivotTo de 60+ studs de uma vez já jogou o personagem pra longe do nó;
 -- em saltos o servidor aceita e a posição real confere antes do golpe.
 local HARVEST_HOP = 24
-local HARVEST_MAX_DIST = 6.5
+local HARVEST_MAX_HOPS = 48           -- teto duro; o número real de saltos sai da distância até o ponto
 local HARVEST_MAX_STALLS = 4
 local HARVEST_STALL_SECONDS = 8
 local HARVEST_MAX_SWINGS = 30
@@ -652,31 +711,72 @@ local HARVEST_SHOW_DELAY = 0.11
 local HARVEST_WINDUP_DELAY = 0.34
 local HARVEST_HIT_DELAY = 0.46
 
-local function computeHarvestSpot(anchor, root)
+-- Chão no XZ pedido: raycast vertical de cima pra baixo, ignorando todos os personagens,
+-- o alvo e partes sem colisão (folhagem). A origem fica POUCO acima da base do alvo
+-- (base+8), nunca acima de tudo: observado em jogo um teto de Terrain ~30 studs acima do
+-- chão desta área — origem base+60 batia no teto (47.5) em vez do chão (17.7).
+local function groundYBelow(x, z, refY, exclude, upOffset)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local list = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr.Character then list[#list+1] = plr.Character end
+    end
+    if exclude then list[#list+1] = exclude end
+    params.FilterDescendantsInstances = list
+    pcall(function() params.RespectCanCollide = true end)
+    params.IgnoreWater = true
+    local origin = Vector3.new(x, (tonumber(refY) or 0) + (upOffset or 8), z)
+    local ok, res = pcall(function() return WS:Raycast(origin, Vector3.new(0, -160, 0), params) end)
+    if ok and res then return res.Position.Y end
+    return nil
+end
+
+local function computeHarvestSpot(anchor, root, exclude)
     local dx, dz = root.Position.X - anchor.X, root.Position.Z - anchor.Z
     local mag = math.sqrt(dx*dx + dz*dz)
     local dir = mag > 0.1 and Vector3.new(dx/mag, 0, dz/mag) or Vector3.new(1, 0, 0)
-    return Vector3.new(anchor.X + dir.X*HARVEST_SPOT_OFFSET, anchor.Y + HARVEST_SPOT_HEIGHT, anchor.Z + dir.Z*HARVEST_SPOT_OFFSET)
+    local off = math.clamp(tonumber(State.HarvestSpotDist) or HARVEST_SPOT_OFFSET, 1.5, 8)
+    local sx, sz = anchor.X + dir.X*off, anchor.Z + dir.Z*off
+    -- Sondas do chão em ordem: base+8, base+22 e, se nada, pivot+4. A base do alvo pode
+    -- ficar enterrada (observado: tronco do SmallFir 12.85 studs abaixo do terreno); a
+    -- sonda +22 resolve esse caso e o pivot fica perto do chão do modelo.
+    local gy = groundYBelow(sx, sz, anchor.Y, exclude, 8)
+    if not gy then gy = groundYBelow(sx, sz, anchor.Y, exclude, 22) end
+    if not gy and exclude and exclude.GetPivot then
+        local okP, cf = pcall(function() return exclude:GetPivot() end)
+        if okP and cf then
+            local g3 = groundYBelow(sx, sz, cf.Position.Y, exclude, 4)
+            if g3 and g3 >= anchor.Y - 20 then gy = g3 end
+        end
+    end
+    local h = math.clamp(tonumber(State.HarvestGroundHeight) or HARVEST_GROUND_HEIGHT, 1.5, 8)
+    if gy then return Vector3.new(sx, gy + h, sz) end
+    return Vector3.new(sx, anchor.Y + HARVEST_SPOT_HEIGHT, sz)
 end
 
-local function moveToHarvestSpot(anchor)
-    local spot = nil
-    for _ = 1, 10 do
-        local char, root = getChar(), getRoot()
-        if not char or not root then return false end
-        if not spot then spot = computeHarvestSpot(anchor, root) end
-        local d = flatDist(root.Position, spot)
-        if d <= 1.6 then return true end
+local function moveToHarvestSpot(anchor, exclude)
+    local root = getRoot()
+    if not root then return false end
+    local spot = computeHarvestSpot(anchor, root, exclude)
+    if not spot then return false end
+    local maxHops = math.clamp(math.ceil(flatDist(root.Position, spot) / HARVEST_HOP) + 2, 1, HARVEST_MAX_HOPS)
+    for _ = 1, maxHops do
+        local char, rt = getChar(), getRoot()
+        if not char or not rt then return false end
+        local d = flatDist(rt.Position, spot)
+        if d <= 1.2 then break end
         local step = math.min(d, HARVEST_HOP)
-        local dir = Vector3.new(spot.X - root.Position.X, 0, spot.Z - root.Position.Z)
+        local dir = Vector3.new(spot.X - rt.Position.X, 0, spot.Z - rt.Position.Z)
         dir = dir.Magnitude > 0.001 and dir.Unit or Vector3.new(1, 0, 0)
-        local nextPos = Vector3.new(root.Position.X + dir.X*step, spot.Y, root.Position.Z + dir.Z*step)
+        local nextPos = Vector3.new(rt.Position.X + dir.X*step, spot.Y, rt.Position.Z + dir.Z*step)
         local ok = pcall(function() char:PivotTo(CFrame.lookAt(nextPos, Vector3.new(anchor.X, nextPos.Y, anchor.Z))) end)
         if not ok then return false end
-        task.wait(0.09)
+        local delay = math.clamp(tonumber(State.HarvestTPDelay) or HARVEST_TP_DELAY, 0.03, 0.5)
+        task.wait(delay)
     end
-    local root = getRoot()
-    return root ~= nil and spot ~= nil and flatDist(root.Position, spot) <= 3.0
+    local finalRoot = getRoot()
+    return finalRoot ~= nil and flatDist(finalRoot.Position, spot) <= 2.5
 end
 
 -- Um golpe completo: Show da ferramenta certa na belt -> Start -> Hit no modelo do nó.
@@ -768,18 +868,163 @@ local function targetSwing(t)
 end
 
 -- ============================================================
--- FARM UI
+-- FARM UI + SELEÇÃO DE TIPOS
 -- ============================================================
+local lastScanKeys = {}       -- chaves listadas no último scan (base para mesclar a seleção)
+local suppressScanCb = false  -- ignora o Callback enquanto o próprio scan mexe no dropdown
+local resDrop, scanLabel = nil, nil
+
+-- Recurso "visível" para o scan: vivo, com geometria carregada (BasePart) e dentro do raio.
+-- Model sem nenhum BasePart é recurso ainda não transmitido para o cliente.
+local function resourceHasGeometry(o)
+    if o:IsA("BasePart") then return true end
+    for _, d in ipairs(o:GetDescendants()) do
+        if d:IsA("BasePart") then return true end
+    end
+    return false
+end
+
+local function scanAvailableResources(logIt)
+    local root = getRoot()
+    local range = math.clamp(tonumber(State.AutoHarvestRange) or 250, 8, 2000)
+    local groups, total = {}, 0
+    local function addHit(key, label, d)
+        local g = groups[key]
+        if not g then g = { label=label, count=0, nearest=d }; groups[key] = g end
+        g.count += 1
+        if d < g.nearest then g.nearest = d end
+        total += 1
+    end
+    if root then
+        local rp = root.Position
+        for _, o in ipairs(getNodeList()) do
+            if isNodeAlive(o) and resourceHasGeometry(o) then
+                local p = getNodePos(o)
+                if p then
+                    local d = flatDist(p, rp)
+                    if d <= range then
+                        local key, label = nodeResourceKey(o)
+                        addHit(key, label, d)
+                    end
+                end
+            end
+        end
+        for _, o in ipairs(CS:GetTagged("MapHittable")) do
+            if isHittableAlive(o) and resourceHasGeometry(o) then
+                local ht = o:GetAttribute("HittableType")
+                if ht then
+                    local okP, cf = pcall(function() return o:GetPivot() end)
+                    if okP and cf then
+                        local d = flatDist(cf.Position, rp)
+                        if d <= range then
+                            local key, label = hittableResourceKey(ht)
+                            addHit(key, label, d)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local keys = {}
+    for k in pairs(groups) do keys[#keys+1] = k end
+    table.sort(keys, function(a, b)
+        local ga, gb = groups[a], groups[b]
+        if ga.nearest ~= gb.nearest then return ga.nearest < gb.nearest end
+        return a < b
+    end)
+
+    local values = {}
+    lastScanKeys = {}
+    for _, k in ipairs(keys) do
+        local g = groups[k]
+        values[k] = string.format("%s x%d (perto %d)", g.label, g.count, math.floor(g.nearest + 0.5))
+        lastScanKeys[k] = true
+    end
+
+    if resDrop then
+        suppressScanCb = true
+        local okS = pcall(function() resDrop:SetValues(values) end)
+        if okS then
+            local sel = {}
+            for k in pairs(values) do if State.HarvestSelected[k] then sel[k] = true end end
+            pcall(function() resDrop:SetValue(sel) end)
+        else
+            warn("[Harvest] Scan: falha ao atualizar a lista de tipos")
+        end
+        suppressScanCb = false
+    end
+
+    local msg
+    if total == 0 then
+        msg = string.format("Nenhum recurso visível no raio de %d studs. Ande até uma área com recursos e verifique de novo.", math.floor(range))
+    else
+        msg = string.format("Visíveis no raio de %d studs: %d recursos, %d tipos. Marque abaixo os que quer coletar.", math.floor(range), total, #keys)
+    end
+    if scanLabel then pcall(function() scanLabel:SetText(msg) end) end
+
+    if logIt then
+        print("[Harvest] " .. msg)
+        for _, k in ipairs(keys) do
+            local g = groups[k]
+            print(string.format("  %s [%s]: %d (mais perto %.1f studs)", g.label, k, g.count, g.nearest))
+        end
+    end
+    return total, #keys
+end
+
+local function onTypeSelectionChanged(sel)
+    if suppressScanCb then return end
+    if type(sel) ~= "table" then sel = {} end
+    for k, v in pairs(sel) do
+        if v then State.HarvestSelected[k] = true end
+    end
+    -- Só mexe nas chaves que o último scan listou: tipo marcado em outra área continua marcado.
+    for k in pairs(lastScanKeys) do
+        if not sel[k] then State.HarvestSelected[k] = nil end
+    end
+    local names = {}
+    for k in pairs(State.HarvestSelected) do names[#names+1] = resourceKeyLabel(k) end
+    table.sort(names)
+    print("[Harvest] Selecao: " .. (#names > 0 and table.concat(names, ", ") or "(vazia)"))
+end
+
+local function clearTypeSelection()
+    State.HarvestSelected = {}
+    suppressScanCb = true
+    if resDrop then pcall(function() resDrop:SetValue({}) end) end
+    suppressScanCb = false
+    if scanLabel then pcall(function() scanLabel:SetText("Seleção limpa. Clique em Verificar recursos perto de mim e marque os tipos que quer coletar.") end) end
+    print("[Harvest] Selecao: (vazia)")
+end
+
 local FarmLeft = Tabs.Farm:AddLeftGroupbox("Auto Coleta")
-UI.toggle(FarmLeft,"AutoHarvestToggle",{Text="Auto Harvest (Ores+Árvores+Arbustos)",Default=false,Callback=function(v) State.AutoHarvest=v end})
+UI.labelWrap(FarmLeft, "Marque os tipos que quer coletar. O loop coleta só o que estiver marcado; se nenhum tipo marcado existir na área, ele para e aguarda você chegar perto de um recurso marcado.")
+UI.button(FarmLeft, "Verificar recursos perto de mim", function() scanAvailableResources(true) end)
+scanLabel = UI.labelWrap(FarmLeft, "Ainda não verificado. Clique em Verificar recursos perto de mim.")
+resDrop = UI.dropdown(FarmLeft,"HarvestTypes",{
+    Text="Tipos para coletar",
+    Values={},
+    Multi=true,
+    Callback=onTypeSelectionChanged,
+})
+UI.button(FarmLeft,"Limpar seleção de tipos",clearTypeSelection)
+UI.toggle(FarmLeft,"AutoHarvestToggle",{Text="Auto Harvest (só tipos marcados)",Default=false,Callback=function(v)
+    State.AutoHarvest=v
+    if v and next(State.HarvestSelected)==nil then
+        notify("Auto Coleta", "Nenhum tipo marcado: use Verificar recursos perto de mim e marque os tipos.", 5)
+    end
+end})
 UI.slider(FarmLeft,"AutoHarvestRange",{Text="Raio busca",Default=250,Min=8,Max=1000,Rounding=0,Suffix=" studs",Callback=function(v) State.AutoHarvestRange=v end})
+UI.slider(FarmLeft,"HarvestSpotDist",{Text="Distância do recurso",Default=3.4,Min=1.5,Max=6.0,Rounding=1,Suffix=" studs",Callback=function(v) State.HarvestSpotDist=v end})
+UI.slider(FarmLeft,"HarvestGroundHeight",{Text="Altura acima do chão",Default=3.0,Min=1.5,Max=6.0,Rounding=1,Suffix=" studs",Callback=function(v) State.HarvestGroundHeight=v end})
+UI.slider(FarmLeft,"HarvestTPDelay",{Text="Delay de teleporte",Default=0.09,Min=0.05,Max=0.30,Rounding=2,Suffix="s",Callback=function(v) State.HarvestTPDelay=v end})
 UI.slider(FarmLeft,"HarvestSwingDelay",{Text="Pausa pós-golpe",Default=0.46,Min=0.30,Max=1.0,Rounding=2,Suffix="s",Callback=function(v) State.HarvestSwingDelay=v end})
-UI.input(FarmLeft,"HarvestFilter",{Text="Filtrar nome (vazio=todos)",Default="",Callback=function(v) State.HarvestFilter=v end})
 UI.button(FarmLeft,"Resetar cooldowns de coleta",clearCooldowns)
 
 local FarmRight = Tabs.Farm:AddRightGroupbox("Debug")
 UI.button(FarmRight,"Scan NodeTypes",function()
-    print("===== SCAN RECURSOS v27 =====")
+    print("===== SCAN RECURSOS v28 =====")
     local list = getNodeList()
     local counts = {}
     for _, o in ipairs(list) do
@@ -802,14 +1047,15 @@ UI.button(FarmRight,"Scan NodeTypes",function()
 end)
 
 -- ============================================================
--- AUTO HARVEST LOOP (v27: HarvestNodes + MapHittables)
+-- AUTO HARVEST LOOP (v28: só tipos marcados; espera sem TP quando o tipo
+-- marcado não existe na área; TP no chão por raycast)
 -- Minério/pedra: Health (HarvestNodes). Árvores/arbustos/forrageiras:
 -- HitsLeft/Broken (MapHittables). Ferramenta e alvo do Hit por tipo.
 -- ============================================================
 spawnT(function()
-    local lastTargetLog = 0
-    local lastAbortLog = 0
+    local lastTargetLog, lastWaitLog, lastAbortLog = 0, 0, 0
     local swings, stalls, lastProgressAt = 0, 0, 0
+    local waiting = false
 
     local function dropTarget(reason)
         if target then
@@ -828,6 +1074,7 @@ spawnT(function()
     while true do
         if not State.AutoHarvest then
             target = nil
+            waiting = false
             task.wait(0.6)
             continue
         end
@@ -838,16 +1085,35 @@ spawnT(function()
             continue
         end
 
-        if target and (not targetAlive(target) or isOnCooldown(target.obj)) then
+        if next(State.HarvestSelected) == nil then
+            target = nil
+            if not waiting or os.clock() - lastWaitLog > 10 then
+                waiting = true
+                lastWaitLog = os.clock()
+                print("[Harvest] Aguardando: nenhum tipo marcado (Verificar recursos perto de mim > Tipos para coletar)")
+            end
+            task.wait(0.5)
+            continue
+        end
+
+        if target and (not targetAlive(target) or isOnCooldown(target.obj) or not State.HarvestSelected[target.key]) then
             target = nil
         end
 
         if not target then
             local t, dist = findNearestTarget(State.AutoHarvestRange)
             if not t then
-                task.wait(0.6)
+                target = nil
+                if not waiting or os.clock() - lastWaitLog > 10 then
+                    waiting = true
+                    lastWaitLog = os.clock()
+                    print(string.format("[Harvest] Aguardando: nenhum recurso marcado no raio de %d studs", math.floor(tonumber(State.AutoHarvestRange) or 250)))
+                end
+                task.wait(0.5)
                 continue
             end
+            if waiting then print("[Harvest] Recomecando: recurso marcado encontrado na area") end
+            waiting = false
             target = t
             swings, stalls, lastProgressAt = 0, 0, os.clock()
             if os.clock() - lastTargetLog > 2 then
@@ -866,10 +1132,13 @@ spawnT(function()
         root = getRoot()
         if not root then target = nil; task.wait(0.2); continue end
 
-        if flatDist(root.Position, anchor) > HARVEST_MAX_DIST then
-            local reached = moveToHarvestSpot(anchor)
+        -- Já perto: não teleporta. Senão vai pro ponto no chão ao lado do recurso.
+        local spotDist = math.clamp(tonumber(State.HarvestSpotDist) or HARVEST_SPOT_OFFSET, 1.5, 8)
+        local nearDist = spotDist + HARVEST_NEAR_MARGIN
+        if flatDist(root.Position, anchor) > nearDist then
+            local reached = moveToHarvestSpot(anchor, target.obj)
             root = getRoot()
-            if not reached or not root or flatDist(root.Position, anchor) > HARVEST_MAX_DIST then
+            if not reached or not root or flatDist(root.Position, anchor) > nearDist + 0.6 then
                 dropTarget("Nao chegou no no")
                 task.wait(0.25)
                 continue
@@ -1399,8 +1668,50 @@ spawnT(function()
     end
 end)
 
-pcall(function() ThemeManager:ApplyToTab(Tabs.UI) end)
+-- ============================================================
+-- ABA UI: tecla do menu (redefinível) + tema + configs
+-- Obsidian lê Library.ToggleKeybind a cada InputBegan do teclado, então trocar
+-- o valor (Enum.KeyCode) já troca a tecla que abre/fecha o menu.
+-- ============================================================
+local UILeft = Tabs.UI:AddLeftGroupbox("Interface")
+if UILeft then
+    UI.labelWrap(UILeft, "Tecla que abre/fecha o menu: clique na caixa da tecla (à direita do botão) e pressione a nova tecla, ex.: Y.")
+    local MenuKeyBtn = UI.button(UILeft, "Tecla que abre/fecha o menu", function() end)
+    if MenuKeyBtn and MenuKeyBtn.AddKeyPicker then
+        local lastKeyName = "RightControl"
+        local resettingKey = false
+        local okK, resK = pcall(function()
+            return MenuKeyBtn:AddKeyPicker("MenuToggleKey", {
+                Text = "Menu",
+                Default = "RightControl",
+                Mode = "Press",
+                NoUI = true,
+                Changed = function(keyCode)
+                    if typeof(keyCode) == "EnumItem" and keyCode.EnumType == Enum.KeyCode then
+                        lastKeyName = keyCode.Name
+                        Library.ToggleKeybind = keyCode
+                        if not resettingKey then
+                            notify("Menu", "Tecla do menu: " .. keyCode.Name, 3)
+                        end
+                    else
+                        notify("Menu", "So tecla de teclado; mantida " .. lastKeyName, 3)
+                        local pk = Library.Options and Library.Options["MenuToggleKey"]
+                        if pk then
+                            resettingKey = true
+                            pcall(function() pk:SetValue({ lastKeyName }) end)
+                            resettingKey = false
+                        end
+                    end
+                end,
+            })
+        end)
+        if not okK then warn("[UI] KeyPicker do menu falhou:", tostring(resK)) end
+    else
+        warn("[UI] Botao da tecla do menu indisponivel (AddKeyPicker ausente)")
+    end
+end
+pcall(function() ThemeManager:ApplyToGroupbox(UILeft) end)
 pcall(function() SaveManager:BuildConfigSection(Tabs.UI) end)
 pcall(function() SaveManager:LoadAutoloadConfig() end)
 
-notify("Fated Realms v27", "Auto Coleta: minério + árvores + arbustos; árvore com Axe na StrikePart, arbusto no punho.", 7)
+notify("Fated Realms v28", "Auto Coleta com seleção de tipos (Verificar recursos perto de mim), TP no chão e sliders de distância/altura/delay; tecla do menu na aba UI.", 8)
