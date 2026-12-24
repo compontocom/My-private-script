@@ -1,6 +1,11 @@
 -- ============================================================
--- Fated Realms Helper v26
--- Base: v25
+-- Fated Realms Helper v27
+-- Base: v26
+-- v27: Auto Coleta estende para MapHittables (árvores, arbustos, arbustos com
+--      frutinhas e forrageiras): árvore quebra com Axe mirado na StrikePart
+--      (StrikeTrunk/Trunk); arbusto/forrageira quebra no punho (Punch) mirando o
+--      próprio model. Vida por tipo: Health (HarvestNodes) x HitsLeft/Broken
+--      (MapHittables). ESP Recursos inclui árvores/arbustos, mais próximos primeiro.
 -- v26: Auto Coleta usa o ciclo real de coleta por golpe (observado em jogo):
 --      BeltWieldRemote Show da ferramenta certa (Pickaxe/Axe) -> MeleeStrikeRemote
 --      Start -> Hit no modelo do nó. O servidor reduz Health do nó; ao zerar o nó
@@ -54,7 +59,7 @@ local okMob, MobClient = pcall(Sonar, "MobClient")
 local okSkill, SkillService = pcall(Sonar, "SkillService")
 local okBurrow, MobBurrowRules = pcall(Sonar, "MobBurrowRules")
 
--- Coleta real (v26): Show da ferramenta na belt + MeleeStrike Start/Hit.
+-- Coleta real (v26/v27): Show da ferramenta na belt + MeleeStrike Start/Hit.
 local BeltWieldRemote = nil
 do
     local okRU, RemoteUtils = pcall(Sonar, "RemoteUtils")
@@ -141,8 +146,21 @@ local CP = {
     ["Marrom"]=Color3.fromRGB(139,69,19),
 }
 
-local CURRENT_VERSION = "v26"
+local CURRENT_VERSION = "v27"
 local CHANGELOG = {
+    { version="v27", date="24/12/2026", sections={
+        { title="Novidades", items={
+            "Auto Coleta agora cobre tudo: minério/pedra (HarvestNodes) + árvores, arbustos, arbustos com frutinhas e forrageiras (MapHittables: cogumelo, cenoura, trigo, areia)",
+            "Ferramenta por tipo: minério com Picareta, árvore com Machado, arbusto/forrageira no punho (sem ferramenta)",
+            "Árvore mira a StrikePart do tronco (StrikeTrunk/Trunk); arbusto/forrageira mira o próprio model",
+            "Auto Coleta detecta a coleta por tipo: Health nos nós de mineração, HitsLeft/Broken nos MapHittables",
+            "ESP Recursos passa a mostrar árvores e arbustos junto com os nós, os mais próximos primeiro",
+        }},
+        { title="Correções", items={
+            "Auto Coleta: o mesmo cooldown por instância e por posição (raio 8 studs) vale para árvores e arbustos",
+            "Auto Coleta: golpe sem queda de vida conta stall (4 sem progresso, 8s parado ou 30 golpes desistem do alvo)",
+        }},
+    }},
     { version="v26", date="24/12/2026", sections={
         { title="Novidades", items={
             "Auto Coleta: coleta pelo ciclo real de golpe — BeltWieldRemote Show da ferramenta certa na belt (Picareta pra minério, Machado pra madeira) + MeleeStrikeRemote Start/Hit no nó; o servidor reduz o Health e os drops caem direto no inventário",
@@ -209,7 +227,7 @@ local CHANGELOG = {
 }
 
 local Window = Library:CreateWindow({
-    Title="Fated Realms Helper v26", Footer="v26 - Auto Coleta por golpes (melee)",
+    Title="Fated Realms Helper v27", Footer="v27 - Auto Coleta: minério + árvores + arbustos (MapHittables)",
     ToggleKeybind=Enum.KeyCode.RightControl, Center=true, AutoShow=true, Resizable=true,
 })
 local Tabs = {
@@ -330,8 +348,8 @@ local function classifyNode(o)
     return o.Name
 end
 
--- Só nós reais de coleta: pasta HarvestNodes (Model com NodeType) + tag HarvestNode.
--- MapHittables fica de fora: são superfícies de golpe (HittableType/HitsLeft), não nós de sessão.
+-- HarvestNodes = nós de coleta de minério/pedra (Model com NodeType) + tag HarvestNode.
+-- Árvores/arbustos/forrageiras são MapHittables (tag própria, HitsLeft/Broken) e entram em findNearestTarget.
 local function getNodeList()
     if os.clock()-nodeCache.ts<2 then return nodeCache.list end
     nodeCache.ts=os.clock()
@@ -351,7 +369,7 @@ local function getNodeList()
 end
 
 -- Ancoragem no chão: parte mais baixa do Model (base da árvore / pedra), não o centro da bounding box.
--- Cache por nó: modelo de recurso é estático, e findNearestNode consulta isto pra cada candidato.
+-- Cache por nó: modelo de recurso é estático, e findNearestTarget consulta isto pra cada candidato.
 local anchorCache = setmetatable({}, {__mode="k"})
 local function getNodeAnchor(node)
     if not node or not node.Parent then return nil end
@@ -436,36 +454,6 @@ spawnT(function()
     end
 end)
 
-local function findNearestNode(maxDist)
-    local root=getRoot(); if not root then return nil, math.huge end
-    local best, bestD = nil, maxDist or math.huge
-    local filt = State.HarvestFilter~="" and State.HarvestFilter:lower() or nil
-    for _,o in ipairs(getNodeList()) do
-        if o.Parent and not isOnCooldown(o) then
-            local hp=o:GetAttribute("Health")
-            if not (type(hp)=="number" and hp<=0) then
-                local p=getNodePos(o)
-                if p then
-                    local d = flatDist(p, root.Position)
-                    if d < bestD then
-                        local ok = true
-                        if filt then
-                            local nt=classifyNode(o):lower()
-                            local nm=o.Name:lower()
-                            ok = nt:find(filt,1,true) ~= nil or nm:find(filt,1,true) ~= nil
-                        end
-                        if ok and not isSpotCooling(getNodeAnchor(o)) then
-                            bestD = d
-                            best = o
-                        end
-                    end
-                end
-            end
-        end
-    end
-    return best, bestD
-end
-
 -- Kind do nó (Mining/Woodcutting) vem do ContentModule Harvesting; fallback pelo NodeType.
 local TOOL_SLOT_FALLBACK = { Mining = "Pickaxe", Woodcutting = "Axe" }
 local function getNodeKind(node)
@@ -485,6 +473,160 @@ local function getToolSlot(kind)
         return HarvestCfg.Tools.Slots[kind]
     end
     return kind and TOOL_SLOT_FALLBACK[kind] or nil
+end
+
+-- ============================================================
+-- MAP HITTABLES (árvores, arbustos, arbustos com frutinhas, forrageiras)
+-- Não ficam em HarvestNodes: tag "MapHittable" (CollectionService), atributos
+-- HittableType / HitsLeft / Broken, definição em StorageUtils.Get("MapHittables").
+-- Observado em jogo: árvore quebra com Axe mirado na StrikePart do tronco
+-- (StrikeTrunk/Trunk); arbusto/forrageira quebra no punho (Punch) mirando o model.
+-- ============================================================
+local MapHitDefs = nil
+do
+    local okSU, StorageUtils = pcall(Sonar, "StorageUtils")
+    if okSU and StorageUtils and type(StorageUtils.Get) == "function" then
+        local okG, mod = pcall(function() return StorageUtils.Get("MapHittables") end)
+        local defs = nil
+        if okG then
+            if type(mod) == "function" then
+                local okM, v = pcall(mod)
+                if okM and type(v) == "table" then defs = v end
+            elseif type(mod) == "table" then
+                defs = mod
+            end
+        end
+        MapHitDefs = defs
+    end
+end
+if not MapHitDefs then warn("[Harvest] MapHittables sem definições; tipo de árvore cai no fallback por nome") end
+
+local MAP_HITTABLE_NAMES = {
+    AppleTree="Macieira", BerryBush="Arbusto de Frutinhas", Bush="Arbusto", Carrots="Cenouras",
+    DesertTree="Árvore do Deserto", Fir="Abeto", GlowingTree="Árvore Brilhante", Mushroom="Cogumelo",
+    Oak="Carvalho", Palm="Palmeira", SandPile="Monte de Areia", SmallFir="Abeto Pequeno",
+    SmallTeak="Teca Pequena", Teak="Teca", Wheat="Trigo",
+}
+local TREE_HITTABLE_TYPES = {
+    AppleTree=true, DesertTree=true, Fir=true, GlowingTree=true, Oak=true,
+    Palm=true, SmallFir=true, SmallTeak=true, Teak=true,
+}
+local function getHittableDef(ht) return ht and MapHitDefs and MapHitDefs[ht] or nil end
+local function getHittableName(ht) return MAP_HITTABLE_NAMES[ht] or tostring(ht or "?") end
+local function isHittableTree(ht)
+    local def = getHittableDef(ht)
+    if def then return def.StrikePart ~= nil or def.Harvest ~= nil end
+    return TREE_HITTABLE_TYPES[ht] == true
+end
+local function isHittableAlive(o)
+    if not o or not o.Parent then return false end
+    if o:GetAttribute("Broken") == true then return false end
+    local hl = o:GetAttribute("HitsLeft")
+    if type(hl) == "number" and hl <= 0 then return false end
+    return true
+end
+-- StrikePart da árvore: nome vem da definição (StrikeTrunk/Trunk); fallback pelos dois nomes.
+local function getHittableStrikePart(o, ht)
+    if not isHittableTree(ht) then return nil end
+    local def = getHittableDef(ht)
+    local want = def and type(def.StrikePart) == "string" and def.StrikePart or nil
+    local names = want and {want} or {"StrikeTrunk", "Trunk"}
+    for _, nm in ipairs(names) do
+        for _, d in ipairs(o:GetDescendants()) do
+            if d:IsA("BasePart") and d.Name == nm then return d end
+        end
+    end
+    return nil
+end
+-- Âncora do hittable: XZ da StrikePart (árvore) ou do pivot (arbusto), Y da base mais baixa do model.
+local function getHittableAnchor(o, ht)
+    if not o or not o.Parent then return nil end
+    local def = getHittableDef(ht)
+    local want = (isHittableTree(ht) and def and type(def.StrikePart) == "string") and def.StrikePart or nil
+    local strike, baseY
+    for _, d in ipairs(o:GetDescendants()) do
+        if d:IsA("BasePart") then
+            if want and d.Name == want and not strike then strike = d end
+            local bottom = d.Position.Y - d.Size.Y * 0.5
+            if not baseY or bottom < baseY then baseY = bottom end
+        end
+    end
+    local cx, cz
+    if strike then
+        cx, cz = strike.Position.X, strike.Position.Z
+    else
+        local ok, cf = pcall(function() return o:GetPivot() end)
+        if ok and cf then cx, cz = cf.Position.X, cf.Position.Z end
+    end
+    if not cx then return nil end
+    if not baseY then
+        local ok, cf = pcall(function() return o:GetPivot() end)
+        baseY = (ok and cf) and cf.Position.Y or 0
+    end
+    return Vector3.new(cx, baseY, cz)
+end
+local hittableAnchorCache = setmetatable({}, {__mode="k"})
+local function getHittableAnchorCached(o, ht)
+    if not o or not o.Parent then return nil end
+    local a = hittableAnchorCache[o]
+    if a then return a end
+    a = getHittableAnchor(o, ht)
+    if a then hittableAnchorCache[o] = a end
+    return a
+end
+
+-- Alvo mais próximo entre HarvestNodes (minério/pedra) e MapHittables (árvores/arbustos/forrageiras).
+-- Retorna descritor {kind="node"|"hittable", obj=instância, ht=tipo} ou nil, distância.
+local function findNearestTarget(maxDist)
+    local root = getRoot(); if not root then return nil, math.huge end
+    local best, bestD = nil, maxDist or math.huge
+    local rootPos = root.Position
+    local filt = (State.HarvestFilter and State.HarvestFilter ~= "") and State.HarvestFilter:lower() or nil
+    local function matches(label, hay)
+        if not filt then return true end
+        if label and label:lower():find(filt, 1, true) then return true end
+        return hay ~= nil and hay:lower():find(filt, 1, true) ~= nil
+    end
+
+    for _, o in ipairs(getNodeList()) do
+        if o.Parent and not isOnCooldown(o) then
+            local hp = o:GetAttribute("Health")
+            if not (type(hp) == "number" and hp <= 0) then
+                local p = getNodePos(o)
+                if p then
+                    local d = flatDist(p, rootPos)
+                    if d < bestD and matches(classifyNode(o), o.Name) then
+                        local anchor = getNodeAnchor(o)
+                        if anchor and not isSpotCooling(anchor) then
+                            bestD = d
+                            best = {kind="node", obj=o}
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    for _, o in ipairs(CS:GetTagged("MapHittable")) do
+        if not isOnCooldown(o) and isHittableAlive(o) then
+            local ht = o:GetAttribute("HittableType")
+            if ht then
+                local okP, cf = pcall(function() return o:GetPivot() end)
+                if okP and cf then
+                    local p = cf.Position
+                    local d = flatDist(p, rootPos)
+                    if d < bestD and matches(getHittableName(ht), o.Name .. " " .. ht) then
+                        local anchor = getHittableAnchorCached(o, ht)
+                        if anchor and not isSpotCooling(anchor) then
+                            bestD = d
+                            best = {kind="hittable", obj=o, ht=ht}
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best, bestD
 end
 
 -- Nó vivo: destruído, Health <= 0 ou FadeAt marcado = já coletado.
@@ -569,7 +711,61 @@ local function doHarvestSwing(node, kind)
     return "nochange", hp1
 end
 
-local targetNode = nil
+-- Golpe em MapHittable: árvore exige Axe e mira a StrikePart (StrikeTrunk/Trunk);
+-- arbusto/forrageira quebra no punho (Punch) mirando o próprio model.
+-- Retornos: "gone" (quebrou/coletou), "hit" (HitsLeft caiu), "nochange", "error".
+local function doHittableSwing(o, ht)
+    local tool = isHittableTree(ht) and (getToolSlot("Woodcutting") or "Axe") or nil
+    if tool and BeltWieldRemote then
+        pcall(function() BeltWieldRemote:FireServer("Show", tool) end)
+        task.wait(HARVEST_SHOW_DELAY)
+    end
+    if not isHittableAlive(o) then return "gone" end
+    local hitTarget = getHittableStrikePart(o, ht) or o
+    local h0 = o:GetAttribute("HitsLeft")
+    local okS, errS = pcall(function() MeleeStrikeRemote:FireServer("Start", "Punch", nil) end)
+    if not okS then
+        if os.clock() - harvestWarnAt > 5 then harvestWarnAt = os.clock(); warn("[Harvest] Start falhou:", tostring(errS)) end
+        return "error", tostring(errS)
+    end
+    task.wait(HARVEST_WINDUP_DELAY)
+    if isHittableAlive(o) then
+        local okH, errH = pcall(function() MeleeStrikeRemote:FireServer("Hit", {hitTarget}) end)
+        if not okH then
+            if os.clock() - harvestWarnAt > 5 then harvestWarnAt = os.clock(); warn("[Harvest] Hit falhou:", tostring(errH)) end
+            return "error", tostring(errH)
+        end
+    end
+    local recover = math.clamp(tonumber(State.HarvestSwingDelay) or HARVEST_HIT_DELAY, 0.30, 1.20)
+    task.wait(recover)
+    if not isHittableAlive(o) then return "gone" end
+    local h1 = o:GetAttribute("HitsLeft")
+    if type(h1) == "number" then
+        if type(h0) == "number" and h1 < h0 then return "hit", h0 - h1 end
+        if h0 == nil then return "hit", 0 end
+    end
+    return "nochange", h1
+end
+
+-- Alvo ativo: descritor {kind="node"|"hittable", obj=instância, ht=tipo}.
+local target = nil
+local function targetAlive(t)
+    if not t or not t.obj then return false end
+    if t.kind == "node" then return isNodeAlive(t.obj) end
+    return isHittableAlive(t.obj)
+end
+local function targetAnchor(t)
+    if t.kind == "node" then return getNodeAnchor(t.obj) end
+    return getHittableAnchorCached(t.obj, t.ht)
+end
+local function targetLabel(t)
+    if t.kind == "node" then return classifyNode(t.obj) end
+    return getHittableName(t.ht)
+end
+local function targetSwing(t)
+    if t.kind == "node" then return doHarvestSwing(t.obj, getNodeKind(t.obj)) end
+    return doHittableSwing(t.obj, t.ht)
+end
 
 -- ============================================================
 -- FARM UI
@@ -583,20 +779,32 @@ UI.button(FarmLeft,"Resetar cooldowns de coleta",clearCooldowns)
 
 local FarmRight = Tabs.Farm:AddRightGroupbox("Debug")
 UI.button(FarmRight,"Scan NodeTypes",function()
-    print("===== SCAN NODES v26 =====")
+    print("===== SCAN RECURSOS v27 =====")
     local list = getNodeList()
     local counts = {}
     for _, o in ipairs(list) do
         local cls = classifyNode(o)
         counts[cls] = (counts[cls] or 0) + 1
     end
-    for k, v in pairs(counts) do print(string.format("  %s: %d", tostring(k), v)) end
-    print("Total:", #list)
-    notify("Scan", #list.." nodes (F9).", 4)
+    for k, v in pairs(counts) do print(string.format("  [node] %s: %d", tostring(k), v)) end
+    local hcounts, htotal = {}, 0
+    for _, o in ipairs(CS:GetTagged("MapHittable")) do
+        local ht = o:GetAttribute("HittableType")
+        if ht then
+            local cls = getHittableName(ht) .. (isHittableTree(ht) and " (árvore)" or " (arbusto)")
+            hcounts[cls] = (hcounts[cls] or 0) + 1
+            htotal = htotal + 1
+        end
+    end
+    for k, v in pairs(hcounts) do print(string.format("  [hittable] %s: %d", tostring(k), v)) end
+    print("Total:", #list, "nodes |", htotal, "MapHittables")
+    notify("Scan", #list .. " nodes + " .. htotal .. " map hittables (F9).", 4)
 end)
 
 -- ============================================================
--- AUTO HARVEST LOOP (v26: Show da ferramenta + MeleeStrike Start/Hit)
+-- AUTO HARVEST LOOP (v27: HarvestNodes + MapHittables)
+-- Minério/pedra: Health (HarvestNodes). Árvores/arbustos/forrageiras:
+-- HitsLeft/Broken (MapHittables). Ferramenta e alvo do Hit por tipo.
 -- ============================================================
 spawnT(function()
     local lastTargetLog = 0
@@ -604,58 +812,59 @@ spawnT(function()
     local swings, stalls, lastProgressAt = 0, 0, 0
 
     local function dropTarget(reason)
-        if targetNode then
-            markCooldown(targetNode, COOLDOWN_TIMEOUT)
-            local anchor = getNodeAnchor(targetNode)
+        if target then
+            markCooldown(target.obj, COOLDOWN_TIMEOUT)
+            local anchor = targetAnchor(target)
             if anchor then markSpot(anchor, COOLDOWN_TIMEOUT) end
             if os.clock() - lastAbortLog > 2 then
                 lastAbortLog = os.clock()
-                print(string.format("[Harvest] %s: %s (golpes=%d, hp=%s)", reason, targetNode.Name, swings, tostring(targetNode:GetAttribute("Health"))))
+                local vida = target.kind == "node" and target.obj:GetAttribute("Health") or target.obj:GetAttribute("HitsLeft")
+                print(string.format("[Harvest] %s: %s (%s) golpes=%d, vida=%s", reason, target.obj.Name, targetLabel(target), swings, tostring(vida)))
             end
         end
-        targetNode = nil
+        target = nil
     end
 
     while true do
         if not State.AutoHarvest then
-            targetNode = nil
+            target = nil
             task.wait(0.6)
             continue
         end
         local root, hum = getRoot(), getHum()
         if not root or not hum or hum.Health <= 0 then
-            targetNode = nil
+            target = nil
             task.wait(0.4)
             continue
         end
 
-        if targetNode and (not isNodeAlive(targetNode) or isOnCooldown(targetNode)) then
-            targetNode = nil
+        if target and (not targetAlive(target) or isOnCooldown(target.obj)) then
+            target = nil
         end
 
-        if not targetNode then
-            local node, dist = findNearestNode(State.AutoHarvestRange)
-            if not node then
+        if not target then
+            local t, dist = findNearestTarget(State.AutoHarvestRange)
+            if not t then
                 task.wait(0.6)
                 continue
             end
-            targetNode = node
+            target = t
             swings, stalls, lastProgressAt = 0, 0, os.clock()
             if os.clock() - lastTargetLog > 2 then
                 lastTargetLog = os.clock()
-                print(string.format("[Harvest] Alvo: %s (%s) %.1f studs", node.Name, classifyNode(node), dist or -1))
+                print(string.format("[Harvest] Alvo: %s (%s) %.1f studs", t.obj.Name, targetLabel(t), dist or -1))
             end
         end
 
-        local anchor = getNodeAnchor(targetNode)
+        local anchor = targetAnchor(target)
         if not anchor then
-            markCooldown(targetNode, COOLDOWN_TIMEOUT)
-            targetNode = nil
+            markCooldown(target.obj, COOLDOWN_TIMEOUT)
+            target = nil
             continue
         end
 
         root = getRoot()
-        if not root then targetNode = nil; task.wait(0.2); continue end
+        if not root then target = nil; task.wait(0.2); continue end
 
         if flatDist(root.Position, anchor) > HARVEST_MAX_DIST then
             local reached = moveToHarvestSpot(anchor)
@@ -667,15 +876,15 @@ spawnT(function()
             end
         end
 
-        local nodeRef = targetNode
-        local res = doHarvestSwing(nodeRef, getNodeKind(nodeRef))
+        local tRef = target
+        local res = targetSwing(tRef)
         swings = swings + 1
 
         if res == "gone" then
-            print(string.format("[Harvest] Coletado: %s (%s) em %d golpes", nodeRef.Name, classifyNode(nodeRef), swings))
-            cooldowns[nodeRef] = os.clock() + COOLDOWN_COLLECTED
+            print(string.format("[Harvest] Coletado: %s (%s) em %d golpes", tRef.obj.Name, targetLabel(tRef), swings))
+            cooldowns[tRef.obj] = os.clock() + COOLDOWN_COLLECTED
             markSpot(anchor, COOLDOWN_COLLECTED)
-            targetNode = nil
+            target = nil
         else
             if res == "hit" then
                 stalls = 0
@@ -1066,31 +1275,56 @@ spawnT(function()
 
         if State.ESPNodes then
             local filt = parseMulti(State.ESPNodesFilter)
-            local shown=0
-            for _,o in ipairs(getNodeList()) do
-                if shown>=State.ESPMaxNodes then break end
+            local cands = {}
+            local function espFiltMatch(label, hay)
+                if not filt then return true end
+                local l, h = label:lower(), hay:lower()
+                for _, term in ipairs(filt) do
+                    if l:find(term, 1, true) or h:find(term, 1, true) then return true end
+                end
+                return false
+            end
+            for _, o in ipairs(getNodeList()) do
                 if o.Parent then
-                    local ok=true
-                    if filt then
-                        ok=false
-                        local nt=classifyNode(o):lower()
-                        local nm=o.Name:lower()
-                        for _,term in ipairs(filt) do if nt:find(term,1,true) or nm:find(term,1,true) then ok=true break end end
-                    end
-                    if ok then
-                        local pos=getNodePos(o)
+                    local label = classifyNode(o)
+                    if espFiltMatch(label, o.Name) then
+                        local pos = getNodePos(o)
                         if pos then
-                            local d=(pos-myPos).Magnitude
-                            if d<=maxD then
-                                seen[o]=true
-                                local hp=o:GetAttribute("Health"); local mhp=o:GetAttribute("MaxHealth")
-                                local hTxt = (hp and mhp) and (hp.."/"..mhp) or hp
-                                setESP(o, State.ESPNodesColor, State.ESPNodesText, mkText(classifyNode(o), d, hTxt), showTxt)
-                                shown=shown+1
+                            local d = (pos - myPos).Magnitude
+                            if d <= maxD then
+                                local hp = o:GetAttribute("Health"); local mhp = o:GetAttribute("MaxHealth")
+                                cands[#cands+1] = {obj=o, d=d, label=label, hp=(hp and mhp) and (hp.."/"..mhp) or hp}
                             end
                         end
                     end
                 end
+            end
+            for _, o in ipairs(CS:GetTagged("MapHittable")) do
+                if o.Parent and isHittableAlive(o) then
+                    local ht = o:GetAttribute("HittableType")
+                    if ht then
+                        local label = getHittableName(ht)
+                        if espFiltMatch(label, o.Name .. " " .. ht) then
+                            local okP, cf = pcall(function() return o:GetPivot() end)
+                            if okP and cf then
+                                local d = (cf.Position - myPos).Magnitude
+                                if d <= maxD then
+                                    local hl = o:GetAttribute("HitsLeft")
+                                    local def = getHittableDef(ht)
+                                    local hmax = def and def.Hits or nil
+                                    cands[#cands+1] = {obj=o, d=d, label=label, hp=(hl and hmax) and (hl.."/"..hmax) or hl}
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            table.sort(cands, function(a, b) return a.d < b.d end)
+            local limit = math.min(#cands, State.ESPMaxNodes or 150)
+            for i = 1, limit do
+                local c = cands[i]
+                seen[c.obj] = true
+                setESP(c.obj, State.ESPNodesColor, State.ESPNodesText, mkText(c.label, c.d, c.hp), showTxt)
             end
         end
 
@@ -1169,4 +1403,4 @@ pcall(function() ThemeManager:ApplyToTab(Tabs.UI) end)
 pcall(function() SaveManager:BuildConfigSection(Tabs.UI) end)
 pcall(function() SaveManager:LoadAutoloadConfig() end)
 
-notify("Fated Realms v26", "Auto Coleta por golpes: Show da ferramenta na belt + MeleeStrike Start/Hit; drops caem no inventário.", 7)
+notify("Fated Realms v27", "Auto Coleta: minério + árvores + arbustos; árvore com Axe na StrikePart, arbusto no punho.", 7)
