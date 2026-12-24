@@ -1,10 +1,11 @@
 -- ============================================================
--- Fated Realms Helper v24
--- Base: v21 (texto que estava na main) + correções v24
--- v21: Auto Harvest estilo v17 + avança pro próximo nó após coleta +
---      timeout 15s (não marca failed por 1 clique) + clique centralizado
--- v24: corrige erro de sintaxe no CharacterAdded (pcall sem fechar) que
---      impedia o script de rodar + botão Limpar ESP fora de escopo
+-- Fated Realms Helper v25
+-- Base: v24 (Auto Coleta corrigido)
+-- v25: Auto Coleta usa o protocolo real (InteractionRemote -> HarvestRemote Started
+--      -> runSwings do jogo). Teleporte no chão ao lado do nó, olhando na horizontal.
+--      Sem clique no centro da tela (não abre mais menu do jogo), sem FireServer("Hit")
+--      manual durante a coleta, alvo só em HarvestNodes reais, cooldown por posição
+--      para não voltar no "fantasma" do nó já coletado.
 -- ============================================================
 local repo = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/"
 local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
@@ -12,7 +13,7 @@ local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))
 local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
 ThemeManager:SetLibrary(Library); SaveManager:SetLibrary(Library)
 SaveManager:IgnoreThemeSettings()
-ThemeManager:SetFolder("FatedRealmsV24"); SaveManager:SetFolder("FatedRealmsV24/Game")
+ThemeManager:SetFolder("FatedRealmsV25"); SaveManager:SetFolder("FatedRealmsV25/Game")
 
 if _G.__FatedCleanup then pcall(_G.__FatedCleanup); _G.__FatedCleanup = nil end
 _G.__FatedThreads = {}; _G.__FatedConns = {}
@@ -36,7 +37,6 @@ local UIS = game:GetService("UserInputService")
 local WS = game:GetService("Workspace")
 local CS = game:GetService("CollectionService")
 local VU = game:GetService("VirtualUser")
-local VIM = game:GetService("VirtualInputManager")
 local LP = Players.LocalPlayer
 local function getCam() return WS.CurrentCamera end
 
@@ -112,8 +112,22 @@ local CP = {
     ["Marrom"]=Color3.fromRGB(139,69,19),
 }
 
-local CURRENT_VERSION = "v24"
+local CURRENT_VERSION = "v25"
 local CHANGELOG = {
+    { version="v25", date="23/12/2026", sections={
+        { title="Correções", items={
+            "Auto Coleta: teleporte agora vai pro chão ao lado do nó (parte mais baixa do model), olhando na horizontal - não fica mais em cima do recurso com a câmera pra cima",
+            "Auto Coleta: removido clique no centro da tela durante a coleta (não abre mais painel de missão/menu do jogo)",
+            "Auto Coleta: removido HarvestRemote FireServer(\"Hit\") manual; a coleta usa o protocolo real (InteractionRemote / HarvestClient.runSwings)",
+            "Auto Coleta: sessão lida pelos eventos HarvestRemote (Started/Stopped/Blocked) - para de insistir em nó já coletado (fantasma)",
+            "Auto Coleta: alvo só em nós reais (HarvestNodes com NodeType / tag), sem duplicatas decorativas de MapHittables",
+            "Auto Coleta: cooldown por posição (raio de 8 studs) além do cooldown por instância",
+        }},
+        { title="Removido", items={
+            "spamClickCenter() no loop de coleta",
+            "Fallback de ProximityPrompt e Replicate no meio do clique central",
+        }},
+    }},
     { version="v24", date="23/12/2026", sections={
         { title="Correções", items={
             "Corrige erro de sintaxe no CharacterAdded (pcall sem fechar) que impedia o script de rodar",
@@ -149,7 +163,7 @@ local CHANGELOG = {
 }
 
 local Window = Library:CreateWindow({
-    Title="Fated Realms Helper v24", Footer="v24 - base v21 corrigida",
+    Title="Fated Realms Helper v25", Footer="v25 - Auto Coleta corrigido",
     ToggleKeybind=Enum.KeyCode.RightControl, Center=true, AutoShow=true, Resizable=true,
 })
 local Tabs = {
@@ -173,16 +187,6 @@ local function getNodePos(n)
         if p then return p.Position end
         local ok, pv = pcall(function() return n:GetPivot() end)
         if ok then return pv.Position end
-    end
-    return nil
-end
-local function getNodeCenter(n)
-    if not n or not n.Parent then return nil end
-    if n:IsA("BasePart") then return n.Position end
-    if n:IsA("Model") then
-        local ok, cf = pcall(function() return n:GetBoundingBox() end)
-        if ok and cf then return cf.Position end
-        return getNodePos(n)
     end
     return nil
 end
@@ -280,6 +284,8 @@ local function classifyNode(o)
     return o.Name
 end
 
+-- Só nós reais de coleta: pasta HarvestNodes (Model com NodeType) + tag HarvestNode.
+-- MapHittables fica de fora: são superfícies de golpe (HittableType/HitsLeft), não nós de sessão.
 local function getNodeList()
     if os.clock()-nodeCache.ts<2 then return nodeCache.list end
     nodeCache.ts=os.clock()
@@ -288,42 +294,60 @@ local function getNodeList()
         if o and o:IsA("Model") and not seen[o] then seen[o]=true; list[#list+1]=o end
     end
     local hn=WS:FindFirstChild("HarvestNodes")
-    if hn then for _,d in ipairs(hn:GetDescendants()) do if d:IsA("Model") and d:GetAttribute("NodeType") then add(d) end end end
-    local mh=WS:FindFirstChild("MapHittables")
-    if mh then
-        for _,d in ipairs(mh:GetDescendants()) do
-            if d:IsA("Model") then
-                local nm=d.Name:lower()
-                if nm:find("tree") or nm:find("oak") or nm:find("pine") or nm:find("birch") or nm:find("maple") or nm:find("palm") then add(d) end
-            end
+    if hn then
+        for _,d in ipairs(hn:GetDescendants()) do
+            if d:IsA("Model") and d:GetAttribute("NodeType") then add(d) end
         end
     end
-    for _,container in ipairs({WS:FindFirstChild("PurgatoryMap"), WS:FindFirstChild("MapHittables"), WS}) do
-        if container then
-            for _,d in ipairs(container:GetDescendants()) do
-                if d:IsA("Model") then
-                    local nm=d.Name:lower()
-                    if nm:find("vampirebush") or (nm:find("bush") and nm:find("generic")) then add(d) end
-                end
-            end
-        end
-    end
-    for _,d in ipairs(WS:GetDescendants()) do if d:IsA("Model") and d.Name=="RandomChestNode" then add(d) end end
-    for _,tag in ipairs({"HarvestNode","Tree","Rock","Ore","Bush","Fruit"}) do
-        for _,o in ipairs(CS:GetTagged(tag)) do if o:IsA("Model") then add(o) end end
-    end
+    for _,o in ipairs(CS:GetTagged("HarvestNode")) do add(o) end
     nodeCache.list=list
     return list
 end
 
--- Cooldowns: 15s collected, 5s timeout, 120s NeedsTool
-local COOLDOWN_COLLECTED = 15
-local COOLDOWN_TIMEOUT = 5
-local COOLDOWN_NEEDSTOOL = 120
-local TARGET_TIMEOUT = 15
+-- Ancoragem no chão: parte mais baixa do Model (base da árvore / pedra), não o centro da bounding box.
+-- Cache por nó: modelo de recurso é estático, e findNearestNode consulta isto pra cada candidato.
+local anchorCache = setmetatable({}, {__mode="k"})
+local function getNodeAnchor(node)
+    if not node or not node.Parent then return nil end
+    local cached = anchorCache[node]
+    if cached then return cached end
+    local anchor
+    if node:IsA("BasePart") then
+        anchor = Vector3.new(node.Position.X, node.Position.Y - node.Size.Y*0.5, node.Position.Z)
+    else
+        local bestY, bx, bz, n = math.huge, nil, nil, 0
+        for _, d in ipairs(node:GetDescendants()) do
+            if d:IsA("BasePart") then
+                local bottom = d.Position.Y - d.Size.Y*0.5
+                if bottom < bestY then bestY = bottom; bx = d.Position.X; bz = d.Position.Z end
+                n += 1
+                if n >= 80 then break end
+            end
+        end
+        if bx then
+            anchor = Vector3.new(bx, bestY, bz)
+        else
+            local ok, cf = pcall(function() return node:GetPivot() end)
+            if ok and cf then anchor = Vector3.new(cf.Position.X, cf.Position.Y - 1, cf.Position.Z)
+            else anchor = getNodePos(node) end
+        end
+    end
+    if anchor then anchorCache[node] = anchor end
+    return anchor
+end
 
-local cooldowns = {}         -- [node] = untilTs
-local needsToolWarned = {}   -- [node] = true
+-- Cooldowns: coleta concluída 30s (instância + posição), timeout 8s, NeedsTool 120s
+local COOLDOWN_COLLECTED = 30
+local COOLDOWN_TIMEOUT = 8
+local COOLDOWN_NEEDSTOOL = 120
+local SPOT_RADIUS = 8
+local TARGET_TIMEOUT = 15
+local RETRY_MIN = 0.3
+local STAY_RADIUS = 8
+
+local cooldowns = setmetatable({}, {__mode="k"})  -- [node] = untilTs
+local needsToolWarned = {}
+local spotCooldowns = {}                          -- { {x=, z=, untilTs=}, ... }
 
 local function isOnCooldown(node)
     local untilTs = cooldowns[node]
@@ -333,9 +357,32 @@ end
 local function markCooldown(node, seconds)
     if node then cooldowns[node] = os.clock() + seconds end
 end
+local function pruneSpots()
+    local now = os.clock()
+    for i=#spotCooldowns,1,-1 do
+        if spotCooldowns[i].untilTs <= now then table.remove(spotCooldowns, i) end
+    end
+end
+local function isSpotCooling(pos)
+    if not pos then return false end
+    local now = os.clock()
+    for _,s in ipairs(spotCooldowns) do
+        if s.untilTs > now then
+            local dx, dz = pos.X - s.x, pos.Z - s.z
+            if dx*dx + dz*dz <= SPOT_RADIUS*SPOT_RADIUS then return true end
+        end
+    end
+    return false
+end
+local function markSpot(pos, seconds)
+    if not pos then return end
+    pruneSpots()
+    spotCooldowns[#spotCooldowns+1] = {x=pos.X, z=pos.Z, untilTs=os.clock()+seconds}
+end
 local function clearCooldowns()
-    cooldowns = {}
+    cooldowns = setmetatable({}, {__mode="k"})
     needsToolWarned = {}
+    spotCooldowns = {}
     notify("Farm", "Cooldowns limpos.", 2)
 end
 
@@ -345,6 +392,7 @@ spawnT(function()
         for node, untilTs in pairs(cooldowns) do
             if not node.Parent or os.clock() > untilTs then cooldowns[node]=nil end
         end
+        pruneSpots()
     end
 end)
 
@@ -353,18 +401,24 @@ local function findNearestNode(maxDist)
     local best, bestD = nil, maxDist or math.huge
     local filt = State.HarvestFilter~="" and State.HarvestFilter:lower() or nil
     for _,o in ipairs(getNodeList()) do
-        if o.Parent and not isOnCooldown(o) then
+        if o.Parent and not isOnCooldown(o) and o:GetAttribute("InteractionEnabled") ~= false then
             local hp=o:GetAttribute("Health")
-            if hp==nil or hp>0 then
-                local ok=true
-                if filt then
-                    local nt=classifyNode(o):lower()
-                    local nm=o.Name:lower()
-                    ok = nt:find(filt,1,true) ~= nil or nm:find(filt,1,true) ~= nil
-                end
-                if ok then
-                    local p=getNodePos(o)
-                    if p then local d=flatDist(p, root.Position); if d<bestD then bestD=d; best=o end end
+            if not (type(hp)=="number" and hp<=0) then
+                local p=getNodePos(o)
+                if p then
+                    local d = flatDist(p, root.Position)
+                    if d < bestD then
+                        local ok = true
+                        if filt then
+                            local nt=classifyNode(o):lower()
+                            local nm=o.Name:lower()
+                            ok = nt:find(filt,1,true) ~= nil or nm:find(filt,1,true) ~= nil
+                        end
+                        if ok and not isSpotCooling(getNodeAnchor(o)) then
+                            bestD = d
+                            best = o
+                        end
+                    end
                 end
             end
         end
@@ -372,14 +426,59 @@ local function findNearestNode(maxDist)
     return best, bestD
 end
 
+local harvestErrorAt = 0
 local isHarvesting = function()
     if not okHarvest or not HarvestClient then return false end
     local ok, v = pcall(function() return HarvestClient.IsHarvesting() end)
-    return ok and v==true
+    if not ok then
+        if os.clock() - harvestErrorAt > 5 then
+            harvestErrorAt = os.clock()
+            warn("[Harvest] IsHarvesting falhou:", tostring(v))
+        end
+        return false
+    end
+    return v==true
 end
 
+-- Estado do alvo/sessão (usado pelo listener e pelo loop)
+local targetNode = nil
+local activeSession = nil
+local activeSessionKind = nil
+local activeSessionAnchor = nil
+
 trackC(HarvestRemote.OnClientEvent:Connect(function(action, arg1, arg2, arg3)
-    if action == "Blocked" and arg2 == "NeedsTool" then
+    if action == "Started" then
+        if typeof(arg1) == "Instance" then
+            activeSession = arg1
+            activeSessionKind = arg2
+            activeSessionAnchor = getNodeAnchor(arg1)
+            print("[Harvest] Sessão iniciada:", arg1:GetFullName(), tostring(arg2))
+        end
+        return
+    end
+    if action == "Stopped" then
+        local node = activeSession
+        local anchor = activeSessionAnchor or (node and getNodeAnchor(node))
+        activeSession = nil
+        activeSessionKind = nil
+        activeSessionAnchor = nil
+        if node then
+            local hp = node.Parent and node:GetAttribute("Health") or nil
+            local collected = (not node.Parent) or (type(hp)=="number" and hp<=0)
+            if collected then
+                cooldowns[node] = os.clock() + COOLDOWN_COLLECTED
+                markSpot(anchor, COOLDOWN_COLLECTED)
+                if targetNode == node then targetNode = nil end
+                print("[Harvest] Coletado:", node.Name, "- indo pro próximo")
+            else
+                cooldowns[node] = os.clock() + 1.5
+                if targetNode == node then targetNode = nil end
+                print("[Harvest] Sessão encerrada cedo:", node.Name, "hp=" .. tostring(hp))
+            end
+        end
+        return
+    end
+    if action == "Blocked" then
         local node = nil
         if typeof(arg1) == "Instance" then node = arg1
         elseif typeof(arg1) == "string" then
@@ -388,15 +487,16 @@ trackC(HarvestRemote.OnClientEvent:Connect(function(action, arg1, arg2, arg3)
             end
         end
         if node then
-            markCooldown(node, COOLDOWN_NEEDSTOOL)
-            if not needsToolWarned[node] then
+            cooldowns[node] = os.clock() + COOLDOWN_NEEDSTOOL
+            markSpot(getNodeAnchor(node), COOLDOWN_NEEDSTOOL)
+            if targetNode == node then targetNode = nil end
+            if arg2 == "NeedsTool" and not needsToolWarned[node] then
                 needsToolWarned[node] = true
                 warn("[Harvest] Precisa ferramenta melhor:", node:GetFullName())
             end
+            print("[Harvest] Bloqueado:", node.Name, tostring(arg2), tostring(arg3))
         end
-    end
-    if action=="Started" or action=="Blocked" or action=="Stopped" then
-        print("[HarvestRemote]", tostring(action), tostring(arg1), tostring(arg2))
+        return
     end
 end))
 
@@ -412,7 +512,7 @@ UI.button(FarmLeft,"Resetar cooldowns de coleta",clearCooldowns)
 
 local FarmRight = Tabs.Farm:AddRightGroupbox("Debug")
 UI.button(FarmRight,"Scan NodeTypes",function()
-    print("===== SCAN NODES v24 =====")
+    print("===== SCAN NODES v25 =====")
     local list = getNodeList()
     local counts = {}
     for _, o in ipairs(list) do
@@ -425,149 +525,125 @@ UI.button(FarmRight,"Scan NodeTypes",function()
 end)
 
 -- ============================================================
--- AUTO HARVEST LOOP (v17 style + advance after collection)
+-- AUTO HARVEST LOOP (v25: protocolo real, teleporte no chão)
 -- ============================================================
-local wasHarvesting = false
-local lastHarvestNode = nil
-local currentTarget = nil
 local targetSince = 0
-local lastTriggerAt = 0
+local attemptAt = 0
 local lastLog = 0
 
-local function spamClickCenter()
-    local cam = getCam()
-    if not cam then return end
-    local vp = cam.ViewportSize
-    local cx = vp.X * 0.5
-    local cy = vp.Y * 0.5
-    VIM:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
-    task.wait(0.03)
-    VIM:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
+local function teleportToNode(node, anchor, root)
+    if not node or not anchor or not root then return end
+    local dx = root.Position.X - anchor.X
+    local dz = root.Position.Z - anchor.Z
+    local mag = math.sqrt(dx*dx + dz*dz)
+    local dir = mag > 0.1 and Vector3.new(dx/mag, 0, dz/mag) or Vector3.new(1, 0, 0)
+    local spot = Vector3.new(anchor.X + dir.X*3.4, anchor.Y + 3.2, anchor.Z + dir.Z*3.4)
+    local face = Vector3.new(anchor.X, spot.Y, anchor.Z)
+    local char = getChar()
+    if char and char.PivotTo then
+        pcall(function() char:PivotTo(CFrame.lookAt(spot, face)) end)
+    end
+end
+
+local noInteractionWarned = {}
+local function tryStartHarvest(node)
+    if not node or not node.Parent then return false end
+    -- Client valida o atributo contra o lookup (Chop/Mine) e o server exige a tag Interaction.
+    -- Sem os dois, o remote é descartado em silêncio: nem tenta.
+    local it = node:GetAttribute("Interaction")
+    if type(it) ~= "string" or not CS:HasTag(node, "Interaction") then
+        if not noInteractionWarned[node] then
+            noInteractionWarned[node] = true
+            warn("[Harvest] Nó sem tag/atributo Interaction:", node:GetFullName(), tostring(it))
+        end
+        return false
+    end
+    -- Replicate(node) = InteractionRemote:FireServer(node) direto, sem o approachNode do jogo.
+    -- Nota: Interact/Replicate são definidos como t1.Interact(self, ...) e chamados com ponto.
+    if okIS and IService and type(IService.Replicate) == "function" then
+        local ok, err = pcall(function() IService.Replicate(node) end)
+        if ok then return true end
+        warn("[Harvest] Replicate falhou:", tostring(err))
+    end
+    local ok, err = pcall(function() InteractionRemote:FireServer(node) end)
+    if not ok then warn("[Harvest] InteractionRemote falhou:", tostring(err)) end
+    return ok
 end
 
 spawnT(function()
     while true do
         if not State.AutoHarvest then
-            wasHarvesting = false
-            lastHarvestNode = nil
-            currentTarget = nil
-            task.wait(1)
+            targetNode = nil
+            task.wait(0.8)
             continue
         end
         local root, hum = getRoot(), getHum()
-        if not root or not hum or hum.Health<=0 then task.wait(0.3); continue end
-
-        -- Currently harvesting: spam click for timing
-        if isHarvesting() then
-            wasHarvesting = true
-            if currentTarget then lastHarvestNode = currentTarget end
-            if lastHarvestNode then
-                spamClickCenter()
-                pcall(function() HarvestRemote:FireServer("Hit") end)
-            end
-            task.wait(0.15)
+        if not root or not hum or hum.Health<=0 then
+            targetNode = nil
+            task.wait(0.4)
             continue
         end
 
-        -- Harvest just ended: mark node as collected
-        if wasHarvesting then
-            if lastHarvestNode then
-                markCooldown(lastHarvestNode, COOLDOWN_COLLECTED)
-                print("[Harvest] Coletado:", lastHarvestNode.Name, "- indo pro próximo")
+        -- Sessão aberta pelo servidor: fica parado; quem golpeia é o runSwings do HarvestClient.
+        if activeSession then
+            local anchor = activeSessionAnchor or getNodeAnchor(activeSession)
+            if anchor and flatDist(root.Position, anchor) > STAY_RADIUS then
+                teleportToNode(activeSession, anchor, root)
             end
-            wasHarvesting = false
-            lastHarvestNode = nil
-            currentTarget = nil
             task.wait(0.3)
             continue
         end
 
-        -- No current target: find one
-        if not currentTarget or not currentTarget.Parent or isOnCooldown(currentTarget) then
+        -- Sessão já em andamento sem evento nosso: espera terminar
+        if isHarvesting() then
+            task.wait(0.3)
+            continue
+        end
+
+        -- Sem alvo válido: escolhe o mais próximo
+        if not targetNode or not targetNode.Parent or isOnCooldown(targetNode)
+            or (type(targetNode:GetAttribute("Health"))=="number" and targetNode:GetAttribute("Health")<=0) then
             local node, dist = findNearestNode(State.AutoHarvestRange)
-            if not node then task.wait(0.5); continue end
-            currentTarget = node
+            if not node then
+                targetNode = nil
+                task.wait(0.6)
+                continue
+            end
+            targetNode = node
             targetSince = os.clock()
+            attemptAt = 0
+            if os.clock() - lastLog > 2 then
+                lastLog = os.clock()
+                print(string.format("[Harvest] Alvo: %s (%s) %.1f studs", node.Name, classifyNode(node), dist or -1))
+            end
         end
 
-        -- Timeout on current target (15s trying without harvest starting)
         if os.clock() - targetSince > TARGET_TIMEOUT then
-            print("[Harvest] Timeout em", currentTarget.Name, "- pulando")
-            markCooldown(currentTarget, COOLDOWN_TIMEOUT)
-            currentTarget = nil
-            task.wait(0.5)
+            print("[Harvest] Timeout em", targetNode.Name, "- pulando")
+            markCooldown(targetNode, COOLDOWN_TIMEOUT)
+            local anchor = getNodeAnchor(targetNode)
+            if anchor then markSpot(anchor, COOLDOWN_TIMEOUT) end
+            targetNode = nil
+            task.wait(0.3)
             continue
         end
 
-        -- Try harvest
-        local node = currentTarget
-        local pos = getNodeCenter(node) or getNodePos(node)
-        if not pos then currentTarget = nil; continue end
-
-        -- Teleport face-to-node
-        local char = getChar()
-        if char and char.PivotTo then
-            local flatDir = Vector3.new(root.Position.X-pos.X, 0, root.Position.Z-pos.Z)
-            local unit = flatDir.Magnitude>0.1 and flatDir.Unit or Vector3.new(1,0,0)
-            local telePos = pos + unit*5 + Vector3.new(0,2,0)
-            pcall(function() char:PivotTo(CFrame.lookAt(telePos, pos)) end)
+        local anchor = getNodeAnchor(targetNode)
+        if not anchor then
+            markCooldown(targetNode, COOLDOWN_TIMEOUT)
+            targetNode = nil
+            continue
         end
 
-        -- Rate limit
-        if os.clock() - lastTriggerAt < State.AutoHarvestReclick then task.wait(0.15); continue end
-        lastTriggerAt = os.clock()
-
-        -- Face camera
-        local cam = getCam()
-        if cam then pcall(function() cam.CFrame = CFrame.new(cam.CFrame.Position, pos) end) end
-        task.wait(0.15)
-
-        -- Click at screen pos
-        if cam then
-            local sp, on = cam:WorldToScreenPoint(pos)
-            if on then
-                VIM:SendMouseButtonEvent(sp.X, sp.Y, 0, true, game, 1)
-                task.wait(0.05)
-                VIM:SendMouseButtonEvent(sp.X, sp.Y, 0, false, game, 1)
-            end
-        end
-        task.wait(0.3)
-
-        -- ProximityPrompt fallback
-        if not isHarvesting() then
-            local pr = node:FindFirstChildWhichIsA("ProximityPrompt", true)
-            if pr then pcall(function() fireproximityprompt(pr) end) end
-            task.wait(0.3)
+        -- Teleporte no chão ao lado do nó (horizontal), só quando estiver longe
+        if flatDist(root.Position, anchor) > 6 then
+            teleportToNode(targetNode, anchor, root)
+            task.wait(0.15)
         end
 
-        -- IS.Replicate fallback
-        if not isHarvesting() and okIS and IService and type(IService.Replicate)=="function" then
-            pcall(function() IService.Replicate(node) end)
-            task.wait(0.3)
-        end
-
-        -- Check if harvest started (v17 style: 4 clicks after)
-        if not isHarvesting() then
-            for _=1,4 do
-                spamClickCenter()
-                pcall(function() HarvestRemote:FireServer("Hit") end)
-                task.wait(0.12)
-            end
-        end
-
-        -- Re-check
-        task.wait(0.2)
-        if isHarvesting() then
-            wasHarvesting = true
-            lastHarvestNode = node
-        end
-
-        if os.clock() - lastLog > 3 then
-            lastLog = os.clock()
-            local tool = getChar() and getChar():FindFirstChildOfClass("Tool")
-            print(string.format("[Harvest] %s (%s) harvest=%s eq=%s",
-                node.Name, classifyNode(node),
-                tostring(isHarvesting()), tool and tool.Name or "NONE"))
+        if os.clock() - attemptAt >= math.max(State.AutoHarvestReclick or RETRY_MIN, RETRY_MIN) then
+            attemptAt = os.clock()
+            tryStartHarvest(targetNode)
         end
         task.wait(0.15)
     end
@@ -1052,4 +1128,4 @@ pcall(function() ThemeManager:ApplyToTab(Tabs.UI) end)
 pcall(function() SaveManager:BuildConfigSection(Tabs.UI) end)
 pcall(function() SaveManager:LoadAutoloadConfig() end)
 
-notify("Fated Realms v24", "Base v21 corrigida: sintaxe do CharacterAdded + botão Limpar ESP. Feature a feature a partir daqui.", 7)
+notify("Fated Realms v25", "Auto Coleta corrigido: teleporte no chão, sem clique no centro, sessão pelo protocolo real e cooldown por posição.", 7)
